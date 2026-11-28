@@ -349,10 +349,11 @@ def usage_path():
     return os.path.join(data_dir(), "usage.jsonl")
 
 
-def log_usage(session, model, tokens, duration_ms, status, now=None):
+def log_usage(session, model, tokens, duration_ms, status, now=None, timing=None):
+    """Строка счётчика за ход; timing — метки задержки хода от моста (cold, prep_ms, start_ms, step_ms, said_ms)."""
     append_line(usage_path(), {"at": time.time() if now is None else now, "session": session, "model": model,
                                "in": tokens.get("in", 0), "out": tokens.get("out", 0), "think": tokens.get("think", 0),
-                               "cache": tokens.get("cache", 0), "ms": duration_ms, "status": status})
+                               "cache": tokens.get("cache", 0), "ms": duration_ms, "status": status, **(timing or {})})
 
 
 def usage_sum(window_s, now=None):

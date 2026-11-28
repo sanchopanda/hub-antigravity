@@ -53,7 +53,9 @@ hub antigravity doctor
 - Ограничитель: ≤ `max_sessions` процессов agy (`flock`; в `hub.json` сейчас 5), блок по квоте и входу (`state.json`),
   свои потолки (`caps`), тихие часы (`quiet`). Исполнители на `claude-agy` включены (`antigravity.executors`,
   по умолчанию `true`). Ход сверх `max_sessions` ждёт свободного места и запускается после завершения другого,
-  не завершаясь ошибкой. Учёт: `moddata/antigravity/usage.jsonl`.
+  не завершаясь ошибкой. Учёт: `moddata/antigravity/usage.jsonl`. В строке хода есть задержка по этапам, мс:
+  `prep_ms` — подготовка моста до записи в agy, `start_ms` — старт нового процесса agy до `init` (есть только
+  при `cold: true`), `step_ms` — от записи до первого шага модели, `said_ms` — от сообщения до первого текста ядру.
 - Режимы разрешений: `bypassPermissions` → `--dangerously-skip-permissions`; `plan` → `--mode plan`;
   `acceptEdits`/`default` → `--mode accept-edits`; `auto` → `--mode auto`. В headless-режиме (`-p=`) при `accept-edits`
   запись внутри рабочей папки проходит, а команды и запись наружу требуют подтверждения и возвращают `denied_actions`

@@ -1,0 +1,11 @@
+# agy поднимается долго (вход, конфиг, MCP): init приходит через полсекунды после запуска
+{"_sleep":0.5}
+{"event":"init","conversation_id":"conv-1","init":{"cwd":"/tmp","tools":[]}}
+{"_turn":1}
+{"event":"step_update","conversation_id":"conv-1","step_index":0,"state":"DONE","step_type":"user_input"}
+{"_sleep":0.3}
+{"event":"step_update","conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"первый"}
+{"event":"result","conversation_id":"conv-1","status":"SUCCESS","response":"первый","duration_seconds":1.0,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":10}}
+{"_turn":2}
+{"event":"step_update","conversation_id":"conv-1","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"второй"}
+{"event":"result","conversation_id":"conv-1","status":"SUCCESS","response":"второй","duration_seconds":2.0,"num_turns":2,"usage":{"input_tokens":200,"output_tokens":20}}

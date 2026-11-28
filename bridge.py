@@ -349,6 +349,7 @@ class Bridge:
         return None
 
     def start_turn(self, texts, slash=None):
+        entered = self.mono()            # метки хода (usage.jsonl): где уходят секунды до первого слова
         self.cfg = store.settings()      # настройки (тихие часы, потолки, исполнители) — по состоянию на начало хода
         self.primary_model = self.base_model or str(self.cfg.get("primary_model") or "")
         self.fallback_model = str(self.cfg.get("fallback_model") or "")
@@ -373,6 +374,7 @@ class Bridge:
         self.turn = translate.Turn(self.uuid, self.model_name, self.cum)
         self.turn.request, self.turn.began, self.turn.sent = joined, self.mono(), self.clock()
         self.turn.slash = slash           # /compact или /recap: ядро ждёт result с num_turns 0, а не ход
+        self.turn.marks = {"entered": entered}
         self.interrupted = False
         if why:
             return self.finish_error(why, kind="refused")
@@ -381,6 +383,7 @@ class Bridge:
         try:
             self.ensure_child()
             self.write_child(joined if slash else self.agy_prompt(joined))
+            self.turn.marks["sent"] = self.mono()
         except OSError as e:
             self.kill_child()
             return self.finish_error(self.start_failure(e), kind="crash")
@@ -450,6 +453,7 @@ class Bridge:
         self.turn.prev_cum = {}
         self.gen += 1
         gen = self.gen
+        self.turn.marks["spawn"] = self.mono()
         self.child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       cwd=self.cwd, env=route.clean_env(self.env), text=True, encoding="utf-8",
                                       bufsize=1, start_new_session=True)
@@ -483,13 +487,39 @@ class Bridge:
         self.heard = self.mono()
         if not self.turn:
             return   # событие вне хода (после прерывания): пропускаем
+        self.mark(ev)
         for msg in self.turn.feed(ev):
+            if msg.get("type") == "assistant" and any(isinstance(b, dict) and b.get("type") == "text"
+                                                      for b in (msg.get("message") or {}).get("content") or []):
+                self.turn.marks.setdefault("said", self.mono())
             self.emit(msg)
         if ev.get("event") == "init" and self.turn.conv:
             store.set_conv(self.uuid, conv=self.turn.conv, session=self.session, model=self.model_name,
                            agy_model=self.model_id)
         if ev.get("event") == "result":
             self.finish_result()
+
+    def mark(self, ev):
+        """Метки старта agy (init нового процесса) и первого шага модели (текст или инструмент) для usage.jsonl."""
+        marks = getattr(self.turn, "marks", None)
+        if marks is None:
+            return
+        kind = ev.get("event")
+        payload = ev.get(kind) if isinstance(kind, str) and isinstance(ev.get(kind), dict) else ev
+        if kind == "init" and "spawn" in marks:
+            marks.setdefault("init", self.mono())
+        elif kind == "step_update" and payload.get("step_type") in ("agent_response", "tool"):
+            marks.setdefault("step", self.mono())
+
+    def timing(self, t):
+        """Поля хода для usage.jsonl, мс: prep — наша подготовка до записи в agy (квота, места, хук, запуск процесса,
+        промпт); start — старт нового процесса agy до init; step — от записи до первого шага модели; said — от сообщения
+        до первого текста ядру; cold — процесс agy поднят в этом ходе. Нет метки — нет поля."""
+        m = getattr(t, "marks", None) or {}
+        ms = lambda a, b: int(max(0.0, m[b] - m[a]) * 1000) if a in m and b in m else None   # noqa: E731
+        out = {"cold": "spawn" in m, "prep_ms": ms("entered", "sent"), "start_ms": ms("spawn", "init"),
+               "step_ms": ms("sent", "step"), "said_ms": ms("entered", "said")}
+        return {k: v for k, v in out.items() if v is not None}
 
     def finish_result(self):
         t = self.turn
@@ -552,7 +582,7 @@ class Bridge:
                              "cache_read_input_tokens": usage.get("cache", 0), "cache_creation_input_tokens": 0}})
         # учёт: ход идёт в счётчик, даже ошибочный, но только если agy успел дать числа или ход был у agy
         if status not in ("refused",):
-            store.log_usage(self.session, self.model_name, usage, ms, status, self.clock())
+            store.log_usage(self.session, self.model_name, usage, ms, status, self.clock(), timing=self.timing(t))
             store.log_turn(self.uuid, "agy", t.request, text, t.tool_names, self.clock())
         if not is_error:
             fields = {"last_agy_at": self.clock(), "instr": getattr(t, "instr_hash", "")}

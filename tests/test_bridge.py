@@ -327,6 +327,28 @@ class Process(Base):
         p.wait_results(2)
         self.assertEqual(len(self.sb.agy_runs()), 1)
 
+    def test_usage_row_splits_the_wait_into_our_part_agy_start_and_the_model(self):
+        """Где уходят секунды до первого слова: подготовка моста, старт agy (только у нового процесса), первый шаг
+        модели, первый текст ядру — в строке usage.jsonl, чтобы разложить задержку без живых проб."""
+        p = self.session("slow_start")
+        p.user("1")
+        p.wait_results(1)
+        p.user("2")
+        p.wait_results(2)
+        self.assertTrue(wait_until(lambda: len(store_rows(self.sb)) == 2))
+        cold, warm = store_rows(self.sb)
+        self.assertIs(cold["cold"], True)
+        self.assertGreaterEqual(cold["start_ms"], 400)                 # init через 0,5 с после запуска agy
+        self.assertGreaterEqual(cold["step_ms"], cold["start_ms"] + 200)   # первый шаг — после старта и паузы модели
+        self.assertGreaterEqual(cold["said_ms"], cold["step_ms"])
+        self.assertLess(cold["prep_ms"], 2000)
+        self.assertIs(warm["cold"], False)
+        self.assertNotIn("start_ms", warm)                             # тёплый процесс: старта agy в ходе нет
+        self.assertLess(warm["step_ms"], 400)
+        for row in (cold, warm):
+            for k in ("prep_ms", "step_ms", "said_ms"):
+                self.assertIsInstance(row[k], int)
+
     def test_agy_that_leaves_between_turns_is_started_again_with_the_conversation(self):
         p = self.session("exit_after")
         p.user("раз")
