@@ -16,6 +16,7 @@ from core import hubmod  # noqa: E402
 
 import agycli as agy_cmd  # noqa: E402
 import handoff  # noqa: E402
+import problems  # noqa: E402
 import quota  # noqa: E402
 import setup as agy_setup  # noqa: E402
 import store  # noqa: E402
@@ -25,7 +26,7 @@ POLL = 15
 
 def default_model():
     """Модель по умолчанию хаба: верхний model или codex.model на хабе Codex."""
-    data = store.read_json(store.hub_json_path())
+    data = store.hub_data()
     codex = data.get("codex") if isinstance(data.get("codex"), dict) else {}
     return data.get("model") or codex.get("model")
 
@@ -63,10 +64,12 @@ def launch(req, cfg=None, default=None):
 @hubmod.hook("launch.env")
 def launch_env(req):
     try:
-        return launch(req, default=default_model())
+        got = launch(req, default=default_model())
     except Exception as e:   # noqa: BLE001 — сбой модуля не должен ронять запуск чужих сессий
-        print(f"antigravity launch.env: {type(e).__name__}", file=sys.stderr, flush=True)
+        problems.report("launch.env", e, "точка launch.env")
         return {}
+    problems.clear("launch.env")
+    return got
 
 
 @hubmod.hook("cli")
@@ -102,18 +105,36 @@ def watch_once(now=None):
 def quota_loop():
     """Отдельный поток опроса `agy /usage` (кэш <= 5 мин), чтобы не тормозить watch_once и хуки модуля."""
     poller = quota.Poller(hubmod.state.set)
-    try:
-        poller.prime()
-    except Exception as e:  # noqa: BLE001 — сбой квоты не должен ронять модуль
-        print(f"antigravity quota prime: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    problems.run_step("quota", poller.prime, "опрос квоты agy")
     while True:
         try:
             poller.step()
         except Exception as e:  # noqa: BLE001 — один плохой проход не останавливает опрос
-            print(f"antigravity quota: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            problems.report("quota", e, "опрос квоты agy")
             time.sleep(quota.REFRESH_FAIL)
             continue
+        problems.clear("quota")
         time.sleep(poller.wait_seconds())
+
+
+def loop_pass():
+    """Один проход фонового цикла. Каждый шаг независим: сбой одного называется (error.json, stderr) и не мешает остальным."""
+    def catalog():
+        cat = {"models": agy_cmd.model_catalog(), "aliases": store.settings().get("models") or {}}
+        if hubmod.state.get("antigravity_models") != cat:
+            hubmod.state.set("antigravity_models", cat)
+
+    problems.run_step("settings", problems.sync_settings_issues, "проверка hub.json")
+    problems.run_step("catalog", catalog, "каталог моделей agy")
+    problems.run_step("agy-config", agy_setup.sync_managed_paths, "настройки agy (hooks.json, mcp_config.json)")
+    problems.run_step("watch", watch_once, "уведомление о блоке")
+    problems.run_step("agy-skills", agy_setup.sync_skills, "скиллы в настройках agy")   # слой хаба или проект изменились
+    problems.run_step("access", _access_pass, "проверка прав")
+    problems.run_step("logs", store.prune_logs, "чистка логов agy")
+
+
+def _access_pass():
+    problems.sync_set("access.", problems.access_issues())
 
 
 @hubmod.on_ready
@@ -121,16 +142,23 @@ def loop():
     threading.Thread(target=quota_loop, name="antigravity-quota", daemon=True).start()
     while True:
         try:
-            catalog = {"models": agy_cmd.model_catalog(), "aliases": store.settings().get("models") or {}}
-            if hubmod.state.get("antigravity_models") != catalog:
-                hubmod.state.set("antigravity_models", catalog)
-            agy_setup.sync_managed_paths()
-            watch_once()
-            agy_setup.sync_skills()   # обновился слой хаба или появился проект — скиллы в конфиге agy догоняют
-        except Exception as e:  # noqa: BLE001 — один плохой проход не останавливает слежение
-            print(f"antigravity: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            loop_pass()
+        except Exception as e:  # noqa: BLE001 — сам проход не должен останавливать слежение
+            problems.report("loop", e, "цикл модуля")
         time.sleep(POLL)
 
 
+def crash_exit(e):
+    """Процесс модуля не умирает молча: причина — строка в error.json (её читают hub doctor и hub antigravity status),
+    stderr (лог ядра) и код 1; ядро после выхода пишет module.error и перезапускает модуль."""
+    print(f"antigravity: модуль остановлен — {problems.report('module', e, 'процесс модуля')}", file=sys.stderr, flush=True)
+    return 1
+
+
 if __name__ == "__main__":
-    hubmod.run()
+    try:
+        hubmod.run()
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 — любое необработанное исключение процесса модуля называется
+        sys.exit(crash_exit(exc))

@@ -144,6 +144,72 @@ class Launch(Env):
             self.main.launch = orig
 
 
+    # -- ошибки процесса модуля: причина названа, а не проглочена ---------------------------------------------------------
+    def error_lines(self):
+        import problems
+        return {k: v["line"] for k, v in problems.current().items()}
+
+    def test_a_launch_env_failure_is_recorded_and_cleared_by_the_next_success(self):
+        orig = self.main.launch
+        self.main.launch = lambda *a, **k: 1 / 0
+        try:
+            self.assertEqual(self.main.launch_env({"model": "claude-agy"}), {})
+        finally:
+            self.main.launch = orig
+        line = self.error_lines()["launch.env"]
+        self.assertIn("ZeroDivisionError", line)
+        self.assertGreaterEqual(len(line.split(" — ")), 3, line)
+        self.main.launch_env({"model": "claude-agy"})
+        self.assertNotIn("launch.env", self.error_lines())
+
+    def test_the_background_pass_names_a_broken_agy_config_and_still_runs_the_other_steps(self):
+        from unittest.mock import patch
+        g = os.path.join(self.dir, "g")
+        os.makedirs(os.path.join(g, "config"))
+        os.environ["HUB_MOD_ANTIGRAVITY_GEMINI"] = g
+        self.addCleanup(os.environ.pop, "HUB_MOD_ANTIGRAVITY_GEMINI", None)
+        os.makedirs(os.path.join(self.dir, "mod", "bin"))
+        agy_setup.setup(g, python="/py", claude="/c", here=os.path.join(self.dir, "mod"))
+        for name in ("hooks.json", "skills.json"):
+            with open(os.path.join(g, "config", name), "w") as f:
+                f.write("{ битый")
+
+        class State(dict):
+            def get(self, k, d=None):
+                return dict.get(self, k, d)
+
+            def set(self, k, v):
+                self[k] = v
+        state = State()
+        with patch.object(self.main.hubmod, "state", state), patch.object(agycli, "model_catalog", return_value=[]):
+            self.main.loop_pass()
+            lines = self.error_lines()
+            self.assertIn("hooks.json", lines["agy-config"])
+            self.assertIn("skills.json", lines["agy-skills"])
+            for text in lines.values():
+                self.assertGreaterEqual(len(text.split(" — ")), 3, text)
+            self.assertIn("antigravity_models", state)                    # шаг каталога моделей сработал, несмотря на сбои
+            for name in ("hooks.json", "skills.json"):                    # чужие файлы не затёрты
+                self.assertEqual(open(os.path.join(g, "config", name)).read(), "{ битый")
+            for name in ("hooks.json", "skills.json"):
+                os.remove(os.path.join(g, "config", name))
+            self.main.loop_pass()
+        self.assertNotIn("agy-config", self.error_lines())
+        self.assertNotIn("agy-skills", self.error_lines())
+
+    def test_the_module_process_exits_with_a_named_reason_not_a_stack(self):
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = self.main.crash_exit(PermissionError(13, "Permission denied", "/x/state.json"))
+        self.assertEqual(code, 1)
+        self.assertIn("модуль остановлен", err.getvalue())
+        self.assertIn("/x/state.json", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("/x/state.json", self.error_lines()["module"])
+
+
 class Commands(Env):
     def test_state_exposes_quota_models_slots_and_exhaustion(self):
         import quota
@@ -175,6 +241,28 @@ class Commands(Env):
         self.assertEqual([x["category"] for x in got], ["Gemini", "Claude", "GPT"])
         self.assertEqual(got[0]["id"], "claude-agy-gemini-4-hydrogen-high")
         self.assertEqual(got[0]["agy_id"], "gemini-4-hydrogen-high")
+
+    def test_xhigh_models_are_not_offered_but_a_chosen_one_still_runs(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        rows = ("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+                "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+                "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+                "gemini-4-neon-high\tGemini 4 Neon (High)\n")
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=rows, stderr="")
+        with patch.object(agycli, "agy_path", return_value="/fake/agy"):
+            got = agycli.model_catalog(now=1000, run=run, force=True)
+        self.assertEqual([x["agy_id"] for x in got], ["gemini-4-hydrogen-high", "gemini-4-neon-high"])
+        # кэш прежней версии с xhigh тоже читается без него
+        store.write_json(os.path.join(store.data_dir(), "models.json"), {"fetched_at": 1000, "models": [
+            {"id": "claude-agy-gemini-4-neon-xhigh", "agy_id": "gemini-4-neon-xhigh", "title": "Neon (XHigh)", "category": "Gemini"},
+            {"id": "claude-agy-gemini-4-neon-high", "agy_id": "gemini-4-neon-high", "title": "Neon (High)", "category": "Gemini"}]})
+        self.assertEqual([x["agy_id"] for x in agycli.model_catalog(now=1001)], ["gemini-4-neon-high"])
+        self.assertFalse(route.offered("gemini-4-hydrogen-xhigh"))
+        self.assertTrue(route.offered("gemini-4-hydrogen-high"))
+        # выбранная раньше xhigh-модель не ломается: id доходит до agy, а усилие xhigh идёт как high
+        self.assertEqual(store.agy_model("claude-agy-gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen-xhigh")
+        self.assertEqual(route.EFFORT["xhigh"], "high")
 
     def test_linux_standard_config_is_found(self):
         os.environ.pop("HUB_CONFIG", None)
@@ -242,31 +330,150 @@ class Commands(Env):
         self.assertTrue(c["ok"])
         self.assertIn("gemini-4-hydrogen-high", c["detail"])
         self.hub({"antigravity": {"primary_model": ""}})                 # нет ни models, ни primary_model
-    def test_xhigh_models_are_not_offered_but_a_chosen_one_still_runs(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        rows = ("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
-                "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
-                "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
-                "gemini-4-neon-high\tGemini 4 Neon (High)\n")
-        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=rows, stderr="")
-        with patch.object(agycli, "agy_path", return_value="/fake/agy"):
-            got = agycli.model_catalog(now=1000, run=run, force=True)
-        self.assertEqual([x["agy_id"] for x in got], ["gemini-4-hydrogen-high", "gemini-4-neon-high"])
-        # кэш прежней версии с xhigh тоже читается без него
-        store.write_json(os.path.join(store.data_dir(), "models.json"), {"fetched_at": 1000, "models": [
-            {"id": "claude-agy-gemini-4-neon-xhigh", "agy_id": "gemini-4-neon-xhigh", "title": "Neon (XHigh)", "category": "Gemini"},
-            {"id": "claude-agy-gemini-4-neon-high", "agy_id": "gemini-4-neon-high", "title": "Neon (High)", "category": "Gemini"}]})
-        self.assertEqual([x["agy_id"] for x in agycli.model_catalog(now=1001)], ["gemini-4-neon-high"])
-        self.assertFalse(route.offered("gemini-4-hydrogen-xhigh"))
-        self.assertTrue(route.offered("gemini-4-hydrogen-high"))
-        # выбранная раньше xhigh-модель не ломается: id доходит до agy, а усилие xhigh идёт как high
-        self.assertEqual(store.agy_model("claude-agy-gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen-xhigh")
-        self.assertEqual(route.EFFORT["xhigh"], "high")
-
         c = {c["name"]: c for c in agycli.doctor()}["antigravity: модели"]
         self.assertFalse(c["ok"])
         self.assertIn("primary_model", c["detail"])
+
+
+    # -- понятные ошибки в doctor / status --------------------------------------------------------------------------------
+    def doctor(self):
+        os.environ["HUB_MOD_ANTIGRAVITY_AGY"] = os.path.join(self.dir, "нет-agy")
+        return {c["name"]: c for c in agycli.doctor()}
+
+    def three(self, text):
+        self.assertGreaterEqual(len(text.split(" — ")), 3, text)
+        self.assertLessEqual(len(text), 500)
+
+    def test_doctor_says_agy_is_missing_in_one_line(self):
+        c = self.doctor()["antigravity: agy"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"])
+        self.assertIn(os.path.join(self.dir, "нет-agy"), c["detail"])
+        self.assertIn("HUB_MOD_ANTIGRAVITY_AGY", c["detail"])
+
+    def test_doctor_says_not_logged_in_after_an_auth_block_or_a_failed_agy_models(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        self.assertNotIn("antigravity: вход", self.doctor())
+        store.set_block("auth", time.time() + 600, "x")
+        c = self.doctor()["antigravity: вход"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"])
+        self.assertIn("hub antigravity unblock", c["detail"])
+        store.clear_block()
+        run = lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="Error: Please sign in")
+        with patch.object(agycli, "agy_path", return_value="/fake/agy"):
+            agycli.model_catalog(now=5000, run=run, force=True)
+        c = self.doctor()["antigravity: вход"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"])
+        ok = lambda *a, **k: SimpleNamespace(returncode=0, stdout="gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n", stderr="")
+        with patch.object(agycli, "agy_path", return_value="/fake/agy"):
+            agycli.model_catalog(now=5001, run=ok, force=True)
+        self.assertNotIn("antigravity: вход", self.doctor())          # вход появился — причина снята
+
+    def test_a_broken_wrong_typed_or_unknown_hub_json_is_named(self):
+        with open(os.environ["HUB_CONFIG"], "w") as f:
+            f.write("{не json")
+        c = self.doctor()["antigravity: hub.json"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"])
+        self.assertEqual(store.settings()["max_sessions"], 2)         # умолчания, не падение
+        self.hub({"antigravity": []})
+        self.assertIn("не объект", self.doctor()["antigravity: hub.json"]["detail"])
+        self.hub([1, 2])
+        self.assertIn("корень не объект", self.doctor()["antigravity: hub.json"]["detail"])
+        self.assertEqual(store.settings()["max_sessions"], 2)
+        self.hub({"antigravity": {"max_sessions": "два", "executors": "yes", "idle_limit_s": True, "mystery": 1,
+                                  "models": {"claude-agy": 5}}})
+        c = self.doctor()["antigravity: hub.json"]
+        self.assertFalse(c["ok"])
+        for part in ("antigravity.max_sessions", "antigravity.executors", "antigravity.idle_limit_s", "antigravity.mystery"):
+            self.assertIn(part, "; ".join(l for l in __import__("problems").settings_issues()))
+        cfg = store.settings()                                         # неверные типы не доходят до работы
+        self.assertEqual((cfg["max_sessions"], cfg["executors"], cfg["idle_limit_s"]), (2, True, 1200))
+        self.hub({"antigravity": {"models": {"claude-agy": "gemini-carbon"}}})
+        self.assertTrue(self.doctor()["antigravity: hub.json"]["ok"])
+
+    def test_doctor_names_files_without_access(self):
+        data = store.data_dir()
+        path = os.path.join(data, "state.json")
+        with open(path, "w") as f:
+            f.write("{}")
+        os.chmod(path, 0o000)
+        self.addCleanup(os.chmod, path, 0o600)
+        c = self.doctor()["antigravity: права"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"])
+        self.assertIn(path, c["detail"])
+        os.chmod(path, 0o600)
+        self.assertTrue(self.doctor()["antigravity: права"]["ok"])
+
+    def test_doctor_names_a_broken_agy_config_file(self):
+        g = os.path.join(self.dir, "gem")
+        os.makedirs(os.path.join(g, "config"))
+        os.environ["HUB_MOD_ANTIGRAVITY_GEMINI"] = g
+        self.addCleanup(os.environ.pop, "HUB_MOD_ANTIGRAVITY_GEMINI", None)
+        for name in ("hooks.json", "skills.json", "mcp_config.json"):
+            with open(os.path.join(g, "config", name), "w") as f:
+                f.write("{ битый")
+        c = self.doctor()["antigravity: настройки agy"]
+        self.assertFalse(c["ok"])
+        self.three(c["detail"].split("; ")[0])
+        self.assertIn("(и ещё 1)", c["detail"])                         # три файла, в 500 знаков влезли две строки
+        import problems
+        all_lines = "\n".join(problems.agy_config_issues())
+        for name in ("hooks.json", "skills.json", "mcp_config.json"):
+            self.assertIn(name, all_lines)
+        os.remove(os.path.join(g, "config", "hooks.json"))
+        os.remove(os.path.join(g, "config", "skills.json"))
+        os.remove(os.path.join(g, "config", "mcp_config.json"))
+        self.assertTrue(self.doctor()["antigravity: настройки agy"]["ok"])
+
+    def test_setup_over_a_broken_agy_config_is_one_line_and_changes_nothing(self):
+        g = os.path.join(self.dir, "gem")
+        os.makedirs(os.path.join(g, "config"))
+        path = os.path.join(g, "config", "mcp_config.json")
+        with open(path, "w") as f:
+            f.write("{ битый")
+        r = agycli.handle(["setup", "--dir", g], caller_owner=True)
+        self.assertEqual(r["code"], 1)
+        self.three(r["err"].strip())
+        self.assertIn("mcp_config.json", r["err"])
+        self.assertNotIn("Traceback", r["err"])
+        self.assertEqual(open(path).read(), "{ битый")
+
+    def test_a_crashing_check_does_not_break_doctor_or_the_command(self):
+        from unittest.mock import patch
+        with patch.object(agycli, "agy_path", side_effect=RuntimeError("взорвалось")):
+            got = agycli.doctor()
+            self.assertEqual(len(got), 1)
+            self.assertFalse(got[0]["ok"])
+            self.three(got[0]["detail"])
+            self.assertIn("взорвалось", got[0]["detail"])
+            r = agycli.handle(["doctor"])
+        self.assertEqual(r["code"], 0)
+
+    def test_status_and_doctor_show_the_module_errors_from_error_json(self):
+        import problems
+        problems.record("loop", problems.line("Сбой: цикл модуля", "RuntimeError: x", "смотри лог"))
+        self.assertIn("ошибка (loop): Сбой: цикл модуля", "\n".join(agycli.status()))
+        c = self.doctor()["antigravity: ошибки модуля"]
+        self.assertFalse(c["ok"])
+        self.assertIn("цикл модуля", c["detail"])
+        problems.clear("loop")
+        self.assertTrue(self.doctor()["antigravity: ошибки модуля"]["ok"])
+
+    def test_secrets_are_masked_in_the_stderr_tail(self):
+        import problems
+        got = problems.mask("GEMINI_API_KEY=AIzaSyAsecretsecretsecret1 x-token: abcdefghijkl Authorization: Bearer abc123def456 ok")
+        for secret in ("secretsecret", "abcdefghijkl", "abc123def456"):
+            self.assertNotIn(secret, got)
+        self.assertIn("ok", got)
+        self.assertEqual(problems.mask("token: expired"), "token: expired")      # короткое слово — не ключ
+        block = problems.stderr_block([f"line {i}" for i in range(30)])
+        self.assertEqual(len(block.split("\n")), 20)
+        self.assertEqual(problems.stderr_block([]), "(stderr agy пуст)")
 
     def test_plist_check_reads_only(self):
         plist = os.path.join(self.dir, "x.plist")
@@ -414,6 +621,65 @@ class Setup(Env):
         self.assertTrue(os.path.exists(path))
         agy_setup.undo(self.g)
         self.assertFalse(os.path.exists(path))
+
+
+    def test_a_temporary_stand_never_writes_the_live_agy_config(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home                                          # «живой» ~/.gemini этого процесса
+        self.addCleanup(os.environ.__setitem__ if old_home else os.environ.pop, *( ("HOME", old_home) if old_home else ("HOME", None)))
+        os.environ.pop("HUB_MOD_ANTIGRAVITY_GEMINI", None)
+        self.assertTrue(agy_setup.sandboxed())                             # данные модуля во временной папке
+        path, changed = agy_setup.sync_skills()                            # так зовёт цикл модуля в стенде
+        self.assertTrue(changed)
+        self.assertEqual(path, os.path.join(store.data_dir(), "gemini", "config", "skills.json"))
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
+        agy_setup.sync_managed_paths()
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
+        self.assertEqual(agy_setup.gemini_dir(), os.path.join(store.data_dir(), "gemini"))
+        self.assertEqual(agy_setup.gemini_dir("/явная"), "/явная")         # явная папка главнее
+
+    def test_skills_json_loses_duplicates_dead_hub_paths_and_stand_leftovers_but_keeps_foreign_entries(self):
+        from unittest.mock import patch
+        alive = os.path.join(self.dir, "alive", ".claude", "skills")
+        os.makedirs(alive)
+        stand = None
+        dead = os.path.join(self.dir, "gone", ".claude", "skills")
+        entries = [{"path": alive}, {"path": alive}, {"path": dead}, {"path": stand}, {"path": "/чужие/скиллы", "exclude": ["x"]},
+                   {"path": "/чужие/скиллы"}, {"name": "без пути"}]
+        fake_tmp = os.path.join(self.dir, "tmp")                            # «временная папка» стенда — только stand/
+        os.makedirs(fake_tmp)
+        stand = os.path.join(fake_tmp, "stand-antigravity-x", "moddata", "antigravity", "skills")
+        os.makedirs(stand)
+        entries[3] = {"path": stand}
+        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
+            got = agy_setup.merge_skills({"entries": entries, "keep": 1}, [], [])
+        self.assertEqual(got["entries"], [{"path": alive}, {"path": "/чужие/скиллы", "exclude": ["x"]}, {"name": "без пути"}])
+        self.assertEqual(got["keep"], 1)
+        # повтор ничего не меняет
+        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
+            self.assertEqual(agy_setup.merge_skills(got, [], []), got)
+
+    def test_the_cleanup_reaches_the_file_with_a_backup(self):
+        dead = os.path.join(self.dir, "gone", ".claude", "skills")
+        path = os.path.join(self.g, "config", "skills.json")
+        with open(path, "w") as f:
+            json.dump({"entries": [{"path": dead}, {"path": dead}]}, f)
+        agy_setup.setup(self.g, python="/py", claude="/c", here=self.mod)
+        entries = [e["path"] for e in json.load(open(path))["entries"]]
+        self.assertNotIn(dead, entries)
+        self.assertEqual(len(entries), len(set(entries)))
+        self.assertTrue(any(".bak-hub-" in f for f in os.listdir(os.path.join(self.g, "config"))))
+
+    def test_linked_worktrees_of_projects_are_not_registered_as_skill_folders(self):
+        wt = os.path.join(self.code, "proj-copy.AbC123")
+        os.makedirs(os.path.join(wt, ".claude", "skills", "gamma"))
+        with open(os.path.join(wt, ".git"), "w") as f:
+            f.write("gitdir: /somewhere/.git/worktrees/x\n")               # у связанной рабочей копии .git — файл
+        entries = agy_setup.skill_entries(home=os.path.join(self.dir, "nohome"))
+        self.assertIn(os.path.join(self.code, "proj", ".claude", "skills"), entries)
+        self.assertNotIn(os.path.join(wt, ".claude", "skills"), entries)
 
     def test_the_active_layer_is_from_check_json_else_the_newest_version(self):
         self.assertEqual(agy_setup.active_layer(self.layers), os.path.join(self.layers, "2.0.0-team"))
@@ -622,65 +888,6 @@ class Sweep(Env):
         self.assertEqual([(m[0], m[2]) for m in moves], [("a", "claude-agy")])
         moves, keep = sweep.plan({"a": "sonnet"}, None, {"a": {"from": "claude-agy", "to": "claude-deepseek"}}, None, "—", 0)
         self.assertEqual((moves, keep), ([], {}))
-
-    def test_a_temporary_stand_never_writes_the_live_agy_config(self):
-        home = os.path.join(self.dir, "home")
-        os.makedirs(home)
-        old_home = os.environ.get("HOME")
-        os.environ["HOME"] = home                                          # «живой» ~/.gemini этого процесса
-        self.addCleanup(os.environ.__setitem__ if old_home else os.environ.pop, *( ("HOME", old_home) if old_home else ("HOME", None)))
-        os.environ.pop("HUB_MOD_ANTIGRAVITY_GEMINI", None)
-        self.assertTrue(agy_setup.sandboxed())                             # данные модуля во временной папке
-        path, changed = agy_setup.sync_skills()                            # так зовёт цикл модуля в стенде
-        self.assertTrue(changed)
-        self.assertEqual(path, os.path.join(store.data_dir(), "gemini", "config", "skills.json"))
-        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
-        agy_setup.sync_managed_paths()
-        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
-        self.assertEqual(agy_setup.gemini_dir(), os.path.join(store.data_dir(), "gemini"))
-        self.assertEqual(agy_setup.gemini_dir("/явная"), "/явная")         # явная папка главнее
-
-    def test_skills_json_loses_duplicates_dead_hub_paths_and_stand_leftovers_but_keeps_foreign_entries(self):
-        from unittest.mock import patch
-        alive = os.path.join(self.dir, "alive", ".claude", "skills")
-        os.makedirs(alive)
-        stand = None
-        dead = os.path.join(self.dir, "gone", ".claude", "skills")
-        entries = [{"path": alive}, {"path": alive}, {"path": dead}, {"path": stand}, {"path": "/чужие/скиллы", "exclude": ["x"]},
-                   {"path": "/чужие/скиллы"}, {"name": "без пути"}]
-        fake_tmp = os.path.join(self.dir, "tmp")                            # «временная папка» стенда — только stand/
-        os.makedirs(fake_tmp)
-        stand = os.path.join(fake_tmp, "stand-antigravity-x", "moddata", "antigravity", "skills")
-        os.makedirs(stand)
-        entries[3] = {"path": stand}
-        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
-            got = agy_setup.merge_skills({"entries": entries, "keep": 1}, [], [])
-        self.assertEqual(got["entries"], [{"path": alive}, {"path": "/чужие/скиллы", "exclude": ["x"]}, {"name": "без пути"}])
-        self.assertEqual(got["keep"], 1)
-        # повтор ничего не меняет
-        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
-            self.assertEqual(agy_setup.merge_skills(got, [], []), got)
-
-    def test_the_cleanup_reaches_the_file_with_a_backup(self):
-        dead = os.path.join(self.dir, "gone", ".claude", "skills")
-        path = os.path.join(self.g, "config", "skills.json")
-        with open(path, "w") as f:
-            json.dump({"entries": [{"path": dead}, {"path": dead}]}, f)
-        agy_setup.setup(self.g, python="/py", claude="/c", here=self.mod)
-        entries = [e["path"] for e in json.load(open(path))["entries"]]
-        self.assertNotIn(dead, entries)
-        self.assertEqual(len(entries), len(set(entries)))
-        self.assertTrue(any(".bak-hub-" in f for f in os.listdir(os.path.join(self.g, "config"))))
-
-    def test_linked_worktrees_of_projects_are_not_registered_as_skill_folders(self):
-        wt = os.path.join(self.code, "proj-copy.AbC123")
-        os.makedirs(os.path.join(wt, ".claude", "skills", "gamma"))
-        with open(os.path.join(wt, ".git"), "w") as f:
-            f.write("gitdir: /somewhere/.git/worktrees/x\n")               # у связанной рабочей копии .git — файл
-        entries = agy_setup.skill_entries(home=os.path.join(self.dir, "nohome"))
-        self.assertIn(os.path.join(self.code, "proj", ".claude", "skills"), entries)
-        self.assertNotIn(os.path.join(wt, ".claude", "skills"), entries)
-
 
 
 class Guard(Env):

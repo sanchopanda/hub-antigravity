@@ -7,6 +7,7 @@ UserPromptSubmit, Stop, SessionEnd). PreToolUse-подсказки про pkill 
 import json
 import subprocess
 
+import problems
 import store
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
@@ -27,7 +28,7 @@ def commands(settings_path, event):
 
 
 def run(settings_path, event, payload, env, runner=subprocess.run):
-    """Вызвать хуки события с JSON на stdin. -> число вызванных; ошибки глотаем (хук не ломает сессию)."""
+    """Вызвать хуки события с JSON на stdin. -> число вызванных; сбой хука не ломает сессию, но причина записана (problems.record)."""
     n = 0
     body = json.dumps({"hook_event_name": event, **payload}, ensure_ascii=False).encode("utf-8")
     for cmd, timeout in commands(settings_path, event):
@@ -35,6 +36,8 @@ def run(settings_path, event, payload, env, runner=subprocess.run):
             runner(cmd, shell=True, input=body, env=env, timeout=min(timeout, TIMEOUT), stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, check=False)
             n += 1
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as e:
+            problems.record("hook", problems.line(f"хук хаба {event} не выполнился", f"{type(e).__name__}: {e}",
+                                                  "проверь команду в файле --settings сессии; ход не прерван"))
             continue
     return n

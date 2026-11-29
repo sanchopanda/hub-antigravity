@@ -67,6 +67,8 @@ def status(cfg=None, now=None):
     lines.append(f"тихие часы: {cfg.get('quiet') or 'выключены'}; исполнители на claude-agy: {'да' if cfg.get('executors') else 'нет'}")
     ds = store.deepseek_spent_today(now)
     lines.append(f"DeepSeek через deepseek_ask за сегодня: {ds:.4f} $ из {float((cfg.get('deepseek') or {}).get('day_usd') or 0):.2f} $")
+    for kind, rec in sorted(problems.current().items()):
+        lines.append(f"ошибка ({kind}): {rec['line']}")
     lines.append("модели: " + (", ".join(f"{k} → {v or 'agy по умолчанию'}" for k, v in sorted(cfg["models"].items())) or f"отображение пусто; основная {cfg.get('primary_model') or 'не задана'} (hub.json, antigravity.primary_model)"))
     return lines
 
@@ -108,8 +110,30 @@ def service_has_shell(platform=None, env=None, host=None, run=subprocess.run):
 
 
 def doctor(cfg=None, run=subprocess.run):
+    """Проверки для hub doctor. Сам doctor не падает: сбой проверки — строка «что — почему — что сделать»."""
+    try:
+        return _doctor(cfg, run)
+    except Exception as e:  # noqa: BLE001 — doctor должен ответить, а не оборвать `hub doctor`
+        return [{"name": "antigravity: doctor", "ok": False, "detail": problems.report("doctor", e, "проверка doctor")[:500]}]
+
+
+def _joined(lines, limit=500):
+    """Строки одной проверки в один detail (<= limit): целые строки, что не влезли — «(и ещё N)»."""
+    shown, used = [], 0
+    for text in lines:
+        extra = len(text) + (2 if shown else 0)
+        if shown and used + extra > limit - 14:
+            break
+        shown.append(text[:limit])
+        used += extra
+    rest = len(lines) - len(shown)
+    return ("; ".join(shown) + (f" (и ещё {rest})" if rest else ""))[:limit]
+
+
+def _doctor(cfg, run):
     cfg = cfg or store.settings()
     out = []
+    shown = set()
     agy = agy_path()
     if os.access(agy, os.X_OK):
         try:
@@ -118,7 +142,10 @@ def doctor(cfg=None, run=subprocess.run):
             ver = "версию узнать не удалось"
         out.append({"name": "antigravity: agy", "ok": True, "detail": f"{agy}: {ver}"})
     else:
-        out.append({"name": "antigravity: agy", "ok": False, "detail": "agy не установлен (шаг 4 плана: ставит владелец)"})
+        out.append({"name": "antigravity: agy", "ok": False, "detail": problems.agy_missing(agy)})
+    issues = problems.settings_issues()
+    shown.update(issues)
+    out.append({"name": "antigravity: hub.json", "ok": not issues, "detail": _joined(issues) or "раздел antigravity в порядке"})
     models = cfg.get("models") or {}
     primary = str(cfg.get("primary_model") or "")
     parts = []
@@ -128,7 +155,7 @@ def doctor(cfg=None, run=subprocess.run):
         parts.append(", ".join(f"{k}→{v or 'по умолчанию'}" for k, v in sorted(models.items())))
     out.append({"name": "antigravity: модели", "ok": bool(models or primary),
                 "detail": "; ".join(parts) or "не заданы ни antigravity.primary_model, ни antigravity.models в hub.json"})
-    host = store.read_json(store.hub_json_path()).get("host")
+    host = store.hub_data().get("host")
     ok, text = service_has_shell(host=host)
     out.append({"name": "antigravity: маршрут", "ok": bool(ok), "detail": text})
     real = agy_setup.real_claude_target()
@@ -139,6 +166,21 @@ def doctor(cfg=None, run=subprocess.run):
         b = bs.get(g)
         out.append({"name": f"antigravity: блок {store.GROUP_LABEL[g]}", "ok": b is None,
                     "detail": (b.get("text") or b.get("reason")) if b else "нет"})
+    seen = problems.current()
+    auth = next((b for b in bs.values() if b.get("reason") == "auth"), None)
+    if auth or "login" in seen:
+        text = (seen.get("login") or {}).get("line") or problems.login_needed()
+        shown.add(text)
+        out.append({"name": "antigravity: вход", "ok": False, "detail": text[:500]})
+    cfg_issues = problems.agy_config_issues()
+    shown.update(cfg_issues)
+    out.append({"name": "antigravity: настройки agy", "ok": not cfg_issues,
+                "detail": _joined(cfg_issues) or "hooks.json, skills.json, mcp_config.json читаются"})
+    access = problems.access_issues()
+    shown.update(access)
+    out.append({"name": "antigravity: права", "ok": not access, "detail": _joined(access) or "папки и файлы доступны"})
+    left = [rec["line"] for kind, rec in sorted(seen.items()) if rec["line"] not in shown]
+    out.append({"name": "antigravity: ошибки модуля", "ok": not left, "detail": _joined(left) or "нет"})
     mode = None
     keys = os.path.join(store.config_dir(), "engines.json")
     if not os.path.exists(keys):
@@ -170,6 +212,8 @@ def _parse_models(text):
         if len(parts) != 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}", parts[0]):
             continue
         agy_id, title = parts
+        if not route.offered(agy_id):
+            continue
         out.append({
             "id": "claude-agy-" + agy_id,
             "agy_id": agy_id,
@@ -212,17 +256,29 @@ def model_catalog(now=None, run=subprocess.run, force=False):
     if not force and models and isinstance(fetched, (int, float)) \
             and 0 <= now - fetched < MODELS_TTL:
         return models
-        if not route.offered(agy_id):
-            continue
+    fresh, tail = [], ""
     try:
         result = run([agy_path(), "models"], capture_output=True, text=True,
                      timeout=20, stdin=subprocess.DEVNULL)
         fresh = _parse_models(result.stdout) if result.returncode == 0 else []
-    except (OSError, subprocess.SubprocessError):
-        fresh = []
+        tail = f"{result.stdout or ''} {getattr(result, 'stderr', '') or ''}".strip()
+    except FileNotFoundError:
+        problems.record("agy-models", problems.agy_missing(agy_path()))
+        return models
+    except (OSError, subprocess.SubprocessError) as e:
+        problems.record("agy-models", problems.line("agy models не выполнился", f"{type(e).__name__}: {e}",
+                                                    "запусти `agy models` в Терминале и посмотри ошибку"))
+        return models
     if fresh:
         store.write_json(cache, {"fetched_at": now, "models": fresh})
+        problems.clear("agy-models")
+        problems.clear("login")
         return fresh
+    if route.classify(tail) == "auth":
+        problems.record("login", problems.login_needed(route.scrub(tail, 120)))
+    else:
+        problems.record("agy-models", problems.line("agy models не дал список моделей", route.scrub(tail, 120) or "ответ пуст",
+                                                    "запусти `agy models` в Терминале и посмотри ошибку"))
     return models
 
 
@@ -258,7 +314,14 @@ def state_payload(now=None):
 
 
 def handle(args, caller_owner=False, now=None):
-    """Ответ точки cli: {out, err, code}."""
+    """Ответ точки cli: {out, err, code}. Сбой команды — одна строка «что — почему — что сделать», не стек."""
+    try:
+        return _handle(args, caller_owner, now)
+    except Exception as e:  # noqa: BLE001 — владелец увидит причину в терминале, она же записана в error.json
+        return {"out": "", "err": problems.report("cli", e, "команда hub antigravity") + "\n", "code": 1}
+
+
+def _handle(args, caller_owner=False, now=None):
     args = list(args or [])
     if not args or args == ["status"]:
         return {"out": "\n".join(status(now=now)) + "\n", "err": "", "code": 0}
