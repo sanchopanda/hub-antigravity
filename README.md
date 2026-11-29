@@ -19,9 +19,19 @@ hub antigravity doctor
 в `$HUB_MOD_ANTIGRAVITY_ROOT/codex_bridge.py`. При обновлении модуль переносит установленные записи хука
 и MCP в конфигурации agy на актуальную версию.
 
-Спека: `~/.hub-personal/antigravity-research/spec.md`. Версия 0.4.6 — модуль включён в хабе (`HUB_CLAUDE` в службе,
-`agy 1.5.18`, `setup` выполнен). Скиллы agy настроены глобально (`~/.gemini/config/skills.json`), исполнители и
+Спека: `~/.hub-personal/antigravity-research/spec.md`. Версия 0.4.7 — модуль включён в хабе (`HUB_CLAUDE` в службе,
+`agy 1.5.18`, `setup` выполнен). Скиллы agy настроены глобально (`~/.gemini/config/skills.json`; без дублей, без мёртвых путей и без связанных рабочих копий проектов; во временной папке данных — тест, стенд — модуль пишет в `<данные>/gemini`, а не в живой `~/.gemini`), исполнители и
 мини-хабы идут через мост, их запреты держит хук agy; в верхней полосе страницы хаба работает веб-виджет остатка квоты.
+
+## Ошибки: что видит владелец
+Каждая ошибка — одна строка «что случилось — почему — что сделать» (`problems.py`), а не стек и не тишина.
+Строка попадает в `hub doctor` и `hub antigravity doctor` / `status` (файл `moddata/antigravity/error.json`), в stderr
+процесса модуля (`logs/mod-antigravity.log` ядра) и в результат хода сессии. Случаи: agy не найден; нет входа в
+аккаунт; неверный `hub.json` (битый JSON, раздел не объект, неизвестное поле, неверный тип — модуль берёт умолчание);
+нет прав на файлы (данные модуля, `~/.gemini/config`, логи); битый `hooks.json`/`skills.json`/`mcp_config.json`
+(файл не затирается); необработанное исключение моста или процесса модуля. При обрыве agy (`hung`, `crash`) результат
+хода несёт последние 20 строк stderr agy (без ключей) и путь к логу agy: мост запускает agy с `--log-file`
+`moddata/antigravity/logs/<беседа>.log` (логи старше 14 дней удаляются).
 
 ## Как это устроено
 - Модель сессии `claude-agy` (id модели agy — `hub.json` → `antigravity.models`, «default» — agy по умолчанию).
@@ -29,7 +39,9 @@ hub antigravity doctor
   На хабе Codex модель задаётся как `codex/claude-agy`.
 - Каталог моделей строится из `agy models`, кэшируется на 5 минут и отдаёт стабильные id
   `claude-agy-<agy-id>`, понятные `displayName` и категории Gemini/Claude/GPT. Это покрывает все модели Gemini,
-  Opus/Sonnet 5.5, GPT-OSS и новые модели без правки UI. Alias `claude-agy-hydrogen` ведёт на
+  Opus/Sonnet 5.5, GPT-OSS и новые модели без правки UI. Модели `*-xhigh` в каталог и селектор
+  не попадают (зависают чаще и стоят больше токенов); уже выбранная xhigh-модель работает дальше, усилие xhigh идёт как high.
+  Alias `claude-agy-hydrogen` ведёт на
   `gemini-4-hydrogen-high`; служебные `claude-agy`/`Antigravity` в меню моделей не выводятся.
 - Селектор модели Antigravity принадлежит модулю (`web/models.js`) и общий для Linux и Mac. В нём показываются
   фактические имена (`Gemini 4 Neon High`, `Claude Opus 5.5 (High)`, `Claude Sonnet 5.5 (High)`), а привязка
