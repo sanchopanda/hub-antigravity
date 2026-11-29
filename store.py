@@ -72,6 +72,12 @@ def read_json(path, default=None):
         return {} if default is None else default
 
 
+def hub_data():
+    """hub.json как словарь: нет файла, битый JSON или не объект — {} (причину называют problems.settings_issues и doctor)."""
+    data = read_json(hub_json_path())
+    return data if isinstance(data, dict) else {}
+
+
 def write_json(path, data):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -83,15 +89,54 @@ def write_json(path, data):
 
 def settings():
     """Раздел antigravity из hub.json поверх умолчаний (вложенные словари сливаются на один уровень)."""
-    raw = read_json(hub_json_path()).get(NAME)
+    raw = hub_data().get(NAME)
     raw = raw if isinstance(raw, dict) else {}
     out = json.loads(json.dumps(DEFAULTS))
     for k, v in raw.items():
         if isinstance(out.get(k), dict) and isinstance(v, dict):
             out[k].update(v)
-        elif k in out:
-            out[k] = v
+        elif k in out and _kind_ok(v, DEFAULTS[k]):
+            out[k] = v          # поле неверного типа не берём: умолчание; причину называет problems.settings_issues
     return out
+
+
+def _kind_ok(value, default):
+    """Тип значения совпадает с типом умолчания (число — не bool; None в умолчании — строка или None)."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if default is None:
+        return value is None or isinstance(value, str)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
+    return isinstance(value, type(default))
+
+
+def log_path(uuid):
+    """Лог agy сессии (agy --log-file): <данные модуля>/logs/<беседа>.log. Папку создаёт тот, кто запускает agy."""
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(uuid or "session"))[:80] or "session"
+    return os.path.join(data_dir(), "logs", f"{name}.log")
+
+
+def prune_logs(max_age_s=14 * 86400, now=None):
+    """Логи agy старше двух недель удаляем: беседа давно ушла. -> число удалённых."""
+    base = os.path.join(data_dir(), "logs")
+    now = time.time() if now is None else now
+    n = 0
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(base, name)
+        try:
+            if os.path.isfile(path) and now - os.path.getmtime(path) > max_age_s:
+                os.remove(path)
+                n += 1
+        except OSError:
+            continue
+    return n
 
 
 def agy_model(model, cfg=None):
