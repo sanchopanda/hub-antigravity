@@ -623,6 +623,65 @@ class Sweep(Env):
         moves, keep = sweep.plan({"a": "sonnet"}, None, {"a": {"from": "claude-agy", "to": "claude-deepseek"}}, None, "—", 0)
         self.assertEqual((moves, keep), ([], {}))
 
+    def test_a_temporary_stand_never_writes_the_live_agy_config(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = home                                          # «живой» ~/.gemini этого процесса
+        self.addCleanup(os.environ.__setitem__ if old_home else os.environ.pop, *( ("HOME", old_home) if old_home else ("HOME", None)))
+        os.environ.pop("HUB_MOD_ANTIGRAVITY_GEMINI", None)
+        self.assertTrue(agy_setup.sandboxed())                             # данные модуля во временной папке
+        path, changed = agy_setup.sync_skills()                            # так зовёт цикл модуля в стенде
+        self.assertTrue(changed)
+        self.assertEqual(path, os.path.join(store.data_dir(), "gemini", "config", "skills.json"))
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
+        agy_setup.sync_managed_paths()
+        self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
+        self.assertEqual(agy_setup.gemini_dir(), os.path.join(store.data_dir(), "gemini"))
+        self.assertEqual(agy_setup.gemini_dir("/явная"), "/явная")         # явная папка главнее
+
+    def test_skills_json_loses_duplicates_dead_hub_paths_and_stand_leftovers_but_keeps_foreign_entries(self):
+        from unittest.mock import patch
+        alive = os.path.join(self.dir, "alive", ".claude", "skills")
+        os.makedirs(alive)
+        stand = None
+        dead = os.path.join(self.dir, "gone", ".claude", "skills")
+        entries = [{"path": alive}, {"path": alive}, {"path": dead}, {"path": stand}, {"path": "/чужие/скиллы", "exclude": ["x"]},
+                   {"path": "/чужие/скиллы"}, {"name": "без пути"}]
+        fake_tmp = os.path.join(self.dir, "tmp")                            # «временная папка» стенда — только stand/
+        os.makedirs(fake_tmp)
+        stand = os.path.join(fake_tmp, "stand-antigravity-x", "moddata", "antigravity", "skills")
+        os.makedirs(stand)
+        entries[3] = {"path": stand}
+        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
+            got = agy_setup.merge_skills({"entries": entries, "keep": 1}, [], [])
+        self.assertEqual(got["entries"], [{"path": alive}, {"path": "/чужие/скиллы", "exclude": ["x"]}, {"name": "без пути"}])
+        self.assertEqual(got["keep"], 1)
+        # повтор ничего не меняет
+        with patch.object(agy_setup, "sandboxed", return_value=False), patch.object(agy_setup.tempfile, "gettempdir", return_value=fake_tmp):
+            self.assertEqual(agy_setup.merge_skills(got, [], []), got)
+
+    def test_the_cleanup_reaches_the_file_with_a_backup(self):
+        dead = os.path.join(self.dir, "gone", ".claude", "skills")
+        path = os.path.join(self.g, "config", "skills.json")
+        with open(path, "w") as f:
+            json.dump({"entries": [{"path": dead}, {"path": dead}]}, f)
+        agy_setup.setup(self.g, python="/py", claude="/c", here=self.mod)
+        entries = [e["path"] for e in json.load(open(path))["entries"]]
+        self.assertNotIn(dead, entries)
+        self.assertEqual(len(entries), len(set(entries)))
+        self.assertTrue(any(".bak-hub-" in f for f in os.listdir(os.path.join(self.g, "config"))))
+
+    def test_linked_worktrees_of_projects_are_not_registered_as_skill_folders(self):
+        wt = os.path.join(self.code, "proj-copy.AbC123")
+        os.makedirs(os.path.join(wt, ".claude", "skills", "gamma"))
+        with open(os.path.join(wt, ".git"), "w") as f:
+            f.write("gitdir: /somewhere/.git/worktrees/x\n")               # у связанной рабочей копии .git — файл
+        entries = agy_setup.skill_entries(home=os.path.join(self.dir, "nohome"))
+        self.assertIn(os.path.join(self.code, "proj", ".claude", "skills"), entries)
+        self.assertNotIn(os.path.join(wt, ".claude", "skills"), entries)
+
+
 
 class Guard(Env):
     @patch.dict(os.environ, {"HUB_ON_CODEX": ""})

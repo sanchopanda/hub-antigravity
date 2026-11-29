@@ -15,9 +15,11 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import problems  # noqa: E402
 import store  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,8 +29,25 @@ FILES = {"mcp": ("config", "mcp_config.json"), "hooks": ("config", "hooks.json")
          "settings": ("antigravity-cli", "settings.json"), "skills": ("config", "skills.json")}
 
 
+def sandboxed():
+    """Модуль работает во временной папке (тест, стенд): живые настройки agy ему не принадлежат."""
+    try:
+        tmp = os.path.realpath(tempfile.gettempdir())
+        here = os.path.realpath(store.data_dir())
+    except OSError:
+        return False
+    return here == tmp or here.startswith(tmp + os.sep)
+
+
 def gemini_dir(explicit=None):
-    return explicit or os.environ.get("HUB_MOD_ANTIGRAVITY_GEMINI") or os.path.expanduser("~/.gemini")
+    """Папка настроек agy. Во временной папке данных (тест, стенд) — своя <данные>/gemini, а не живой ~/.gemini: так
+    стенды больше не дописывают свои пути в настоящий skills.json."""
+    given = explicit or os.environ.get("HUB_MOD_ANTIGRAVITY_GEMINI")
+    if given:
+        return given
+    if sandboxed():
+        return os.path.join(store.data_dir(), "gemini")
+    return os.path.expanduser("~/.gemini")
 
 
 def manifest_path():
@@ -40,8 +59,8 @@ def paths(base):
 
 
 def read(path):
-    """Файл настроек как словарь; нет файла или файл пустой (agy создаёт заготовку 0 байт) — {}; битый JSON — ошибка
-    (не затираем чужое)."""
+    """Файл настроек как словарь; нет файла или файл пустой (agy создаёт заготовку 0 байт) — {}; битый JSON —
+    problems.BadConfig (ValueError с понятной строкой; чужое не затираем)."""
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
@@ -49,9 +68,12 @@ def read(path):
         return {}
     if not text.strip():
         return {}
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise problems.BadConfig(path, f"{e.msg}, строка {e.lineno}" if hasattr(e, "lineno") else e) from e
     if not isinstance(data, dict):
-        raise ValueError(f"{path}: не словарь JSON")
+        raise problems.BadConfig(path, f"в корне {type(data).__name__}, нужен объект {{}}")
     return data
 
 
@@ -168,7 +190,7 @@ def copy_plugin_skills(dry=False):
 def skill_entries(home=None, dry=False):
     """Каталоги скиллов, которые видят сессии Claude: скиллы плагинов действующего слоя хаба (их копии для agy),
     личные (~/.claude/skills) и проектов (~/code/<проект>/.claude/skills). Только существующие: путь в конфиге agy не
-    должен вести в никуда. Рабочие копии (worktrees) не берём — это те же скиллы проекта."""
+    должен вести в никуда. Рабочие копии (worktrees, у них .git — файл) не берём — это те же скиллы проекта."""
     home = home or os.path.expanduser("~")
     out = []
     root = copy_plugin_skills(dry)
@@ -184,14 +206,43 @@ def skill_entries(home=None, dry=False):
         names = []
     for name in names:
         path = os.path.join(code, name, ".claude", "skills")
-        if not name.startswith(".") and os.path.isdir(path):
-            out.append(path)
+        if name.startswith(".") or not os.path.isdir(path):
+            continue
+        if os.path.isfile(os.path.join(code, name, ".git")):
+            continue            # связанная рабочая копия (git worktree): те же скиллы, что у основного проекта
+        out.append(path)
     return list(dict.fromkeys(out))
+
+
+OURS_SHAPED = re.compile(r"(?:/\.claude/skills|/moddata/antigravity/skills)/?$")
+
+
+def tidy_entries(entries):
+    """Записи skills.json без дублей (по пути, первая остаётся) и без мёртвых путей вида, который пишет хаб
+    (`…/.claude/skills`, `…/moddata/antigravity/skills`): каталога нет или он во временной папке — записи место не здесь. Чужие записи другого
+    вида остаются, даже если пути на диске нет (может быть не подключён диск)."""
+    out, seen = [], set()
+    live = not sandboxed()
+    tmp = os.path.realpath(tempfile.gettempdir()) + os.sep
+    for e in entries:
+        path = e.get("path") if isinstance(e, dict) else None
+        if isinstance(path, str):
+            if path in seen:
+                continue
+            seen.add(path)
+            if OURS_SHAPED.search(path):
+                if not os.path.isdir(path):
+                    continue
+                # временный стенд дописал свой каталог в живой конфиг: в рабочем хабе такой записи быть не может
+                if live and os.path.realpath(path).startswith(tmp):
+                    continue
+        out.append(e)
+    return out
 
 
 def merge_skills(data, own_old, own_new):
     """skills.json agy: записи из own_old (наши прошлые) заменяются на own_new, чужие записи и чужие ключи остаются.
-    Повторный запуск даёт тот же файл."""
+    Дубли и мёртвые пути хаба убираются (tidy_entries). Повторный запуск даёт тот же файл."""
     data = json.loads(json.dumps(data))
     old = set(own_old or [])
     entries = [e for e in (data.get("entries") or []) if not (isinstance(e, dict) and e.get("path") in old)]
@@ -200,6 +251,7 @@ def merge_skills(data, own_old, own_new):
         if path not in have:
             entries.append({"path": path})
             have.add(path)
+    entries = tidy_entries(entries)
     if entries:
         data["entries"] = entries
     else:
@@ -284,10 +336,7 @@ def sync_skills(base=None, dry=False, man=None, save=True, force=False):
     rec = data_man.get(path, {})
     if not force and os.path.exists(skills_off_path()):   # после --undo не возвращаем записи, пока не позовут setup
         return path, False
-    try:
-        before = read(path)
-    except ValueError:      # чужой битый файл не затираем
-        return path, False
+    before = read(path)         # чужой битый файл не затираем: BadConfig с понятной строкой идёт вызывающему
     desired = skill_entries(dry=dry)
     after = merge_skills(before, rec.get("own"), desired)
     changed = after != before
