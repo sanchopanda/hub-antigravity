@@ -4,7 +4,7 @@
 Сценарий — FAKE_AGY_SCENARIO. Строки файла — события agy как есть; служебные ключи с «_»:
   {"_turn": N}              — дальше события ответа на N-е сообщение (до него — то, что agy пишет при запуске);
   {"_sleep": S}             — пауза;  {"_hang": true} — молчать «навсегда»;
-  {"_exit": K, "_stderr": T} — записать T в stderr и выйти с кодом K посреди хода;
+  {"_exit": K, "_stderr": T} — записать T в stderr и выйти с кодом K посреди хода; {"_stderr": T} без _exit — только записать;
   "__ECHO__" в тексте       — подставляется содержимое пришедшего сообщения.
 Аргументы, имена переменных окружения и сообщения пишутся в FAKE_AGY_LOG (по строке на событие). Строка stdin с
 event control_request / control_response — код выхода 2, как у agy (док). Это тест формата по документации Google;
@@ -54,6 +54,9 @@ def play(events, echo):
             time.sleep(float(ev["_sleep"]))
         elif ev.get("_hang"):
             time.sleep(3600)
+        elif "_stderr" in ev and "_exit" not in ev:
+            sys.stderr.write(str(ev["_stderr"]) + "\n")
+            sys.stderr.flush()
         elif "_exit" in ev:
             sys.stderr.write(str(ev.get("_stderr", "")) + "\n")
             sys.stderr.flush()

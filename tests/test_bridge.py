@@ -542,6 +542,130 @@ class Gates(Base):
         self.assertIn("agy не установлен", r["result"])
 
 
+
+class Errors(Base):
+    """Понятные ошибки: одна строка «что случилось — почему — что сделать»; хвост stderr и лог agy при обрыве."""
+
+    def three_parts(self, text):
+        head = text.split("\n")[0]
+        self.assertGreaterEqual(len(head.split(" — ")), 3, head)
+
+    def error_json(self):
+        path = os.path.join(self.sb.data, "error.json")
+        return json.load(open(path)) if os.path.exists(path) else {}
+
+    def test_a_silent_agy_leaves_the_stderr_tail_without_secrets_and_the_log_path(self):
+        p = self.session("hang_stderr", env={"HUB_MOD_ANTIGRAVITY_IDLE": "1.5"})
+        p.user("x")
+        r = p.wait_results(1, timeout=20)[0]
+        self.assertTrue(r["is_error"])
+        self.three_parts(r["result"])
+        self.assertIn("молчит", r["result"])
+        self.assertIn("хвост stderr agy", r["result"])
+        self.assertIn("stream reset by peer", r["result"])
+        for secret in ("secretsecret", "abcdef123456789"):
+            self.assertNotIn(secret, r["result"])
+        self.assertIn("***", r["result"])
+        argv = self.sb.agy_runs()[0]["argv"]
+        log = argv[argv.index("--log-file") + 1]                           # свой лог agy на сессию
+        self.assertEqual(os.path.dirname(log), os.path.join(self.sb.data, "logs"))
+        self.assertIn(f"лог agy: {log}", r["result"])
+        self.assertFalse(route.CORE_TEXT.search(r["result"]))
+
+    def test_a_crashed_agy_also_leaves_the_tail_and_the_log_path(self):
+        p = self.session("crash")
+        p.user("x")
+        r = p.wait_results(1)[0]
+        self.assertTrue(r["is_error"])
+        self.three_parts(r["result"])
+        self.assertIn("panic: runtime error", r["result"])
+        self.assertIn("лог agy:", r["result"])
+
+    def test_missing_agy_is_one_line_with_what_why_and_what_to_do(self):
+        p = self.session("text", env={"HUB_MOD_ANTIGRAVITY_AGY": "/нет/agy"})
+        p.user("x")
+        r = p.wait_results(1)[0]
+        self.three_parts(r["result"])
+        self.assertIn("agy не установлен", r["result"])
+        self.assertIn("/нет/agy", r["result"])
+        self.assertIn("HUB_MOD_ANTIGRAVITY_AGY", r["result"])
+
+    def test_a_file_that_is_not_executable_is_named_too(self):
+        path = os.path.join(self.sb.dir, "agy-no-exec")
+        open(path, "w").write("#!/bin/sh\n")
+        os.chmod(path, 0o644)
+        p = self.session("text", env={"HUB_MOD_ANTIGRAVITY_AGY": path})
+        p.user("x")
+        r = p.wait_results(1)[0]
+        self.three_parts(r["result"])
+        self.assertIn(path, r["result"])
+
+    def test_start_failure_names_not_found_and_no_permission(self):
+        import bridge
+        b = bridge.Bridge.__new__(bridge.Bridge)
+        b.agy_path = "/x/agy"
+        self.assertIn("agy не установлен", b.start_failure(FileNotFoundError(2, "No such file or directory", "/x/agy")))
+        got = b.start_failure(PermissionError(13, "Permission denied", "/x/agy"))
+        self.three_parts(got)
+        self.assertIn("chmod +x /x/agy", got)
+        other = b.start_failure(PermissionError(13, "Permission denied", "/data/state.json"))
+        self.three_parts(other)
+        self.assertIn("/data/state.json", other)
+
+    def test_not_logged_in_is_one_line_with_the_next_step(self):
+        p = self.session("auth")
+        p.user("x")
+        r = p.wait_results(1)[0]
+        self.three_parts(r["result"])
+        self.assertIn("agy", r["result"])
+        self.assertIn("hub antigravity unblock", r["result"])
+        self.assertFalse(route.CORE_TEXT.search(r["result"]))
+
+    def test_a_broken_hub_json_is_named_and_the_session_runs_on_defaults(self):
+        with open(self.sb.cfg, "w") as f:
+            f.write("{не json")
+        p = self.session("text")
+        p.user("x")
+        self.assertFalse(p.wait_results(1)[0]["is_error"])
+        errs = self.error_json()
+        self.assertTrue(any("hub.json не читается как JSON" in v["line"] for v in errs.values()), errs)
+
+    def test_wrong_types_and_unknown_fields_in_hub_json_are_named(self):
+        self.sb.set_hub({"antigravity": {"models": {"claude-agy": "fake-model"}, "max_sessions": "два", "foo": 1}})
+        p = self.session("text")
+        p.user("x")
+        self.assertFalse(p.wait_results(1)[0]["is_error"])
+        lines = [v["line"] for v in self.error_json().values()]
+        self.assertTrue(any("antigravity.max_sessions" in x and "неверный тип" in x for x in lines), lines)
+        self.assertTrue(any("antigravity.foo" in x and "неизвестное поле" in x for x in lines), lines)
+        for x in lines:
+            self.assertGreaterEqual(len(x.split(" — ")), 3, x)
+
+    def test_an_unhandled_exception_in_the_bridge_is_a_line_and_an_error_result(self):
+        os.makedirs(os.path.join(self.sb.data, "convs.json"))              # запись беседы падает посреди хода
+        p = self.session("text")
+        p.user("x")
+        r = p.wait_results(1)[0]
+        self.assertTrue(r["is_error"])
+        self.assertIn("мост упал", r["result"])
+        self.three_parts(r["result"])
+        self.assertEqual(p.close(), 1)
+        self.assertIn("мост упал", self.error_json()["bridge"]["line"])
+
+    def test_the_bridge_that_cannot_start_says_why_on_stderr(self):
+        import subprocess
+        os.chmod(self.sb.data, 0o500)                                      # нет прав писать в папку данных
+        self.addCleanup(os.chmod, self.sb.data, 0o700)
+        r = subprocess.run([sys.executable, "-I", os.path.join(helpers.MODULE, "bridge.py"),
+                            *self.sb.argv(deny=("Bash(git commit:*)",))],
+                           input="", capture_output=True, text=True, timeout=20, env=self.sb.env("text"), cwd=self.sb.dir)
+        self.assertEqual(r.returncode, 1)
+        err = r.stderr.strip()
+        self.assertIn("мост не запустился", err)
+        self.assertIn("нет прав на", err)
+        self.assertNotIn("Traceback", err)
+
+
 class Instructions(Base):
     def test_first_message_carries_the_hub_instructions_once(self):
         p = self.session("echo")

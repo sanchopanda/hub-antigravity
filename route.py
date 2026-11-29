@@ -118,7 +118,7 @@ def mode_flags(mode):
     return ["--dangerously-skip-permissions"]   # bypassPermissions — режим хаба по умолчанию
 
 
-def agy_argv(agy, p, model_id, conv_id=None):
+def agy_argv(agy, p, model_id, conv_id=None, log_file=None):
     """Командная строка agy для сессии: один долгий процесс со stream-json в обе стороны (§1.3 вариант A)."""
     # `-p=` — пустой промпт: без него agy берёт `--input-format` как промпт (живая проба 27.11, agy 1.5.15)
     cmd = [agy, "-p=", "--input-format", "stream-json", "--output-format", "stream-json"]
@@ -128,6 +128,8 @@ def agy_argv(agy, p, model_id, conv_id=None):
         cmd += ["--model", model_id]
     if p.get("effort") in EFFORT:
         cmd += ["--effort", EFFORT[p["effort"]]]
+    if log_file:
+        cmd += ["--log-file", log_file]      # свой лог на сессию: при обрыве мост называет его путь в результате хода
     return cmd + mode_flags(p.get("mode"))
 
 

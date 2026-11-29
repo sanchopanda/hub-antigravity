@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I н�
 import deny  # noqa: E402
 import handoff  # noqa: E402
 import hooks  # noqa: E402
+import problems  # noqa: E402
 import quota  # noqa: E402
 import route  # noqa: E402
 import store  # noqa: E402
@@ -104,6 +105,7 @@ class Bridge:
         # "default" — метка модуля для «agy по умолчанию» (пустую строку ядро вырезает из окружения): флаг --model не нужен
         model = self.env.get("HUB_MOD_ANTIGRAVITY_MODEL", "")
         self.cfg = store.settings()
+        problems.sync_settings_issues()      # hub.json с ошибкой: строка в stderr и error.json, ход идёт на умолчаниях
         self.base_model = "" if model in ("", "default") else model
         # модель на ход выбирается по живой квоте групп (§2): настроенная, пока у её группы есть запас, иначе запасная
         self.primary_model = self.base_model or str(self.cfg.get("primary_model") or "")
@@ -152,6 +154,28 @@ class Bridge:
 
     # -- запуск и конец ------------------------------------------------------------------------------
     def run(self):
+        """Цикл моста. Необработанное исключение не уходит в стек: строка «что — почему — что сделать» в error.json,
+        stderr и результат хода (если ход идёт), потом код 1."""
+        try:
+            return self._run()
+        except Exception as e:  # noqa: BLE001 — любая поломка моста должна назваться, а не оборвать поток молча
+            return self.crash(e)
+
+    def crash(self, e):
+        text = "Antigravity: мост упал — " + problems.describe(e, "мост")
+        problems.record("bridge", text)
+        try:
+            if self.turn and not getattr(self.turn, "resulted", False):
+                self.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "duration_ms": 0,
+                           "num_turns": 1, "result": text, "session_id": self.uuid, "total_cost_usd": None,
+                           "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+                                     "cache_creation_input_tokens": 0}})
+            self.kill_child()
+        except Exception as inner:  # noqa: BLE001 — результат уже не доставить (поток закрыт): причина в stderr
+            print(f"antigravity: {problems.describe(inner, 'мост при аварийном выходе')}", file=sys.stderr, flush=True)
+        return 1
+
+    def _run(self):
         try:
             signal.signal(signal.SIGTERM, lambda *_: self.q.put(("term",)))
         except ValueError:   # не главный поток (тест)
@@ -321,7 +345,7 @@ class Bridge:
             self.slot = slot
         if not os.access(self.agy_path, os.X_OK):
             self.release_slot()
-            return "Antigravity: agy не установлен (hub antigravity doctor)"
+            return problems.agy_missing(self.agy_path)
         return None
 
     def start_turn(self, texts, slash=None):
@@ -359,8 +383,20 @@ class Bridge:
             self.write_child(joined if slash else self.agy_prompt(joined))
         except OSError as e:
             self.kill_child()
-            return self.finish_error(f"Antigravity: не запустился ({type(e).__name__})", kind="crash")
+            return self.finish_error(self.start_failure(e), kind="crash")
         self.heard = self.mono()
+
+    def start_failure(self, e):
+        """Строка «что — почему — что сделать» для OSError при запуске agy (не найден, нет прав, нет места, лог)."""
+        shown = getattr(e, "filename", None)
+        if isinstance(e, FileNotFoundError) and (shown in (None, self.agy_path) or not os.access(self.agy_path, os.X_OK)):
+            return problems.agy_missing(self.agy_path)
+        if isinstance(e, PermissionError) and shown == self.agy_path:
+            return problems.line("Antigravity: agy не запускается", f"{self.agy_path}: нет права на выполнение",
+                                 f"chmod +x {self.agy_path}")
+        text = "Antigravity: не запустился — " + problems.describe(e, "запуск agy")
+        problems.record("agy-start", text)
+        return text
 
     def agy_prompt(self, joined):
         """Что уходит в agy: сообщения владельца; в новой беседе — ещё инструкции хаба (§5.4) и выжимка чужих ходов (§6)."""
@@ -381,6 +417,22 @@ class Bridge:
         parts.append(joined)
         return "\n\n".join(parts)
 
+    def agy_log(self):
+        """Путь лога agy этой сессии (agy --log-file); папка недоступна — запуск идёт без лога, причина записана."""
+        path = store.log_path(self.uuid)
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        except OSError as e:
+            problems.report("agy-log", e, "лог agy")
+            return None
+        problems.clear("agy-log")
+        return path
+
+    def log_note(self):
+        """Хвост stderr agy и путь лога: что сохранить в результате хода при обрыве."""
+        path = store.log_path(self.uuid)
+        return f"хвост stderr agy:\n{problems.stderr_block(self.stderr_tail)}\nлог agy: {path}"
+
     def child_alive(self):
         return self.child is not None and self.child.poll() is None
 
@@ -392,7 +444,7 @@ class Bridge:
             self.stop_child(graceful=True)
         self.child = None
         rec = store.conv(self.uuid)
-        argv = route.agy_argv(self.agy_path, self.p, self.model_id, rec.get("conv"))
+        argv = route.agy_argv(self.agy_path, self.p, self.model_id, rec.get("conv"), self.agy_log())
         self.child_model = self.model_id
         self.cum, self.stderr_tail = {}, deque(maxlen=20)
         self.turn.prev_cum = {}
@@ -467,8 +519,8 @@ class Bridge:
         живёт дальше, и следующий ход пойдёт на запасной модели (выбор в choose_model)."""
         now = self.clock()
         if verdict == "auth":
-            store.set_block("auth", now + 30 * 86400, "Antigravity: нужен вход. Запусти `agy` в Терминале и войди, затем `hub antigravity unblock`", now)
-            return "Antigravity: нужен вход. Запусти `agy` в Терминале и войди"
+            store.set_block("auth", now + 30 * 86400, problems.login_needed(), now)
+            return problems.login_needed()
         group = self.turn_group
         label = (store.GROUP_LABEL.get(group, "") + " ") if group else ""
         wait = route.reset_after(raw + " " + " ".join(self.stderr_tail)) or self.cfg["block_default_s"]
@@ -492,6 +544,7 @@ class Bridge:
             self.emit(self._error_text_msg(t, text))
         # ядру важно «не ноль» у обычного хода (ноль — это /compact и /recap: их ответ не ход, а факт session.compacted/recap)
         turns = 0 if getattr(t, "slash", None) else 1
+        t.resulted = True       # аварийный выход моста (crash) не шлёт второй result за тот же ход
         self.emit({"type": "result", "subtype": "success" if not is_error else "error_during_execution",
                    "is_error": bool(is_error), "duration_ms": ms, "num_turns": turns,
                    "result": text, "session_id": self.uuid, "total_cost_usd": None,
@@ -539,7 +592,9 @@ class Bridge:
         if verdict:
             return self.finish_error(self.block_for(verdict, err), kind=verdict)
         # живая проба agy 1.5.18: на ошибке/прерывании agy шлёт result ERROR и выходит с rc=1; сюда доходит только аварийный выход без result
-        return self.finish_error(f"Antigravity: процесс agy вышел посреди хода (код {code}). {route.scrub(err, 200)}".strip(),
+        why = route.scrub(err, 200) or "stderr пуст"
+        return self.finish_error(problems.line("Antigravity: процесс agy вышел посреди хода", f"код {code}, {why}",
+                                               "повтори ход; если повторяется — открой лог agy") + "\n" + self.log_note(),
                                  kind="crash")
 
     def on_tick(self):
@@ -553,7 +608,10 @@ class Bridge:
         quiet = self.mono() - self.heard
         if quiet > self.idle_limit:
             self.kill_child()
-            return self.finish_error(f"Antigravity: agy молчит {int(quiet // 60) or 1} мин, процесс снят", kind="hung")
+            return self.finish_error(
+                problems.line(f"Antigravity: agy молчит {int(quiet // 60) or 1} мин, процесс снят",
+                              "ответа от agy нет (обрыв сети или зависший запрос к серверу)",
+                              "повтори ход; причину ищи в хвосте stderr и логе ниже") + "\n" + self.log_note(), kind="hung")
         if (quiet >= VISIBLE_WAIT_S and self.mono() - self.last_visible_wait >= VISIBLE_REPEAT_S
                 and not getattr(self.turn, "slash", None)):
             self.last_visible_wait = self.mono()
@@ -611,7 +669,13 @@ def main(argv, env=None):
     if which == "claude":
         real = route.real_claude()
         os.execv(real, [real] + argv)
-    return Bridge(argv, env).run()
+    try:
+        bridge = Bridge(argv, env)
+    except Exception as e:  # noqa: BLE001 — мост не поднялся (нет прав на папку данных, битый ввод): назвать причину
+        text = "Antigravity: мост не запустился — " + problems.describe(e, "мост")
+        problems.record("bridge", text)
+        return 1
+    return bridge.run()
 
 
 if __name__ == "__main__":
