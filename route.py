@@ -100,6 +100,12 @@ def decide(argv, env=None):
 EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "max"}
 
 
+def offered(model_id):
+    """Модель можно предложить в выборе: *-xhigh не предлагаем (зависает чаще и стоит больше токенов). Уже выбранная
+    xhigh-модель работает дальше: id доходит до agy как есть, а `--effort xhigh` из EFFORT идёт как high."""
+    return not str(model_id or "").lower().endswith("-xhigh")
+
+
 def mode_flags(mode):
     """Режим разрешений ядра -> флаги agy (§5.3)."""
     m = str(mode or "")

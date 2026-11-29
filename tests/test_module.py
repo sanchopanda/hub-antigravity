@@ -242,6 +242,28 @@ class Commands(Env):
         self.assertTrue(c["ok"])
         self.assertIn("gemini-4-hydrogen-high", c["detail"])
         self.hub({"antigravity": {"primary_model": ""}})                 # нет ни models, ни primary_model
+    def test_xhigh_models_are_not_offered_but_a_chosen_one_still_runs(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        rows = ("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+                "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+                "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+                "gemini-4-neon-high\tGemini 4 Neon (High)\n")
+        run = lambda *a, **k: SimpleNamespace(returncode=0, stdout=rows, stderr="")
+        with patch.object(agycli, "agy_path", return_value="/fake/agy"):
+            got = agycli.model_catalog(now=1000, run=run, force=True)
+        self.assertEqual([x["agy_id"] for x in got], ["gemini-4-hydrogen-high", "gemini-4-neon-high"])
+        # кэш прежней версии с xhigh тоже читается без него
+        store.write_json(os.path.join(store.data_dir(), "models.json"), {"fetched_at": 1000, "models": [
+            {"id": "claude-agy-gemini-4-neon-xhigh", "agy_id": "gemini-4-neon-xhigh", "title": "Neon (XHigh)", "category": "Gemini"},
+            {"id": "claude-agy-gemini-4-neon-high", "agy_id": "gemini-4-neon-high", "title": "Neon (High)", "category": "Gemini"}]})
+        self.assertEqual([x["agy_id"] for x in agycli.model_catalog(now=1001)], ["gemini-4-neon-high"])
+        self.assertFalse(route.offered("gemini-4-hydrogen-xhigh"))
+        self.assertTrue(route.offered("gemini-4-hydrogen-high"))
+        # выбранная раньше xhigh-модель не ломается: id доходит до agy, а усилие xhigh идёт как high
+        self.assertEqual(store.agy_model("claude-agy-gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen-xhigh")
+        self.assertEqual(route.EFFORT["xhigh"], "high")
+
         c = {c["name"]: c for c in agycli.doctor()}["antigravity: модели"]
         self.assertFalse(c["ok"])
         self.assertIn("primary_model", c["detail"])

@@ -7,6 +7,8 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import problems  # noqa: E402
+import route  # noqa: E402
 import setup as agy_setup  # noqa: E402
 import store  # noqa: E402
 import sweep  # noqa: E402
@@ -185,7 +187,7 @@ def _normalize_models(rows):
         if not isinstance(row, dict):
             continue
         agy_id = str(row.get("agy_id") or row.get("id") or "").strip()
-        if not agy_id:
+        if not agy_id or not route.offered(row.get("agy_id") or agy_id):
             continue
         wrapper = agy_id if agy_id.startswith("claude-agy-") else "claude-agy-" + agy_id
         actual = str(row.get("agy_id") or agy_id)
@@ -210,6 +212,8 @@ def model_catalog(now=None, run=subprocess.run, force=False):
     if not force and models and isinstance(fetched, (int, float)) \
             and 0 <= now - fetched < MODELS_TTL:
         return models
+        if not route.offered(agy_id):
+            continue
     try:
         result = run([agy_path(), "models"], capture_output=True, text=True,
                      timeout=20, stdin=subprocess.DEVNULL)

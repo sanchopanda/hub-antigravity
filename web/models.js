@@ -1,5 +1,13 @@
 const AGY_MODEL = /(^|[-_/])agy($|[-_])|claude-(?:opus|sonnet)-5-5/i;
-const EFFORT_ORDER = ["Low", "Medium", "High", "XHigh"];
+const EFFORT_ORDER = ["Low", "Medium", "High"];
+// XHigh не предлагаем: у agy он чаще зависает и стоит заметно больше токенов. Уже выбранная xhigh-модель сессии
+// продолжает работать (route.EFFORT: xhigh -> high), селектор показывает для неё High.
+const XHIGH_ID = /-xhigh$/i;
+
+export function isXHigh(item) {
+  return XHIGH_ID.test(String(item?.agy_id || item?.id || ""))
+    || /^xhigh$/i.test(splitModelTitle(item?.title || item?.displayName).effort);
+}
 
 function currentModel(session) {
   return String(session?.model || session?.info?.model || "").replace(/^codex\//, "");
@@ -32,7 +40,7 @@ function effortSortKey(effort) {
 export function modelGroups(models) {
   const entries = new Map();
   for (const item of Array.isArray(models) ? models : []) {
-    if (!item || !item.id) continue;
+    if (!item || !item.id || isXHigh(item)) continue;
     const {base, effort} = splitModelTitle(item.title || item.displayName, item.agy_id || item.id);
     const category = item.category || "Другие";
     const key = `${category}\0${base}`;
@@ -124,7 +132,7 @@ export default function register(hub) {
 
       const {models, aliases} = catalog(snap);
       const requested = currentModel(session);
-      const actual = aliases[requested] || requested.replace(/^claude-agy-/, "");
+      const actual = (aliases[requested] || requested.replace(/^claude-agy-/, "")).replace(XHIGH_ID, "-high");
       const byCategory = modelGroups(models);
 
       const entries = new Map();
@@ -190,7 +198,7 @@ export default function register(hub) {
               return option;
             }));
           }
-          const chosenVariant = variants.find((v) => v.id === selectedItem.id) || variants[0];
+          const chosenVariant = variants.find((v) => v.id === selectedItem.id) || pickVariant(activeEntry, "High");
           if (chosenVariant && (effortListChanged || modelChanged)) {
             effortSelect.value = chosenVariant.id;
           }

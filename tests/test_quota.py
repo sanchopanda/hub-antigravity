@@ -306,7 +306,7 @@ console.log("JS_OK");
         models_js = os.path.join(MODULE, "web", "models.js")
         script = f"""
 import assert from "node:assert/strict";
-import {{ splitModelTitle, modelGroups, pickVariant }} from {json.dumps("file://" + models_js)};
+import {{ splitModelTitle, modelGroups, pickVariant, isXHigh }} from {json.dumps("file://" + models_js)};
 
 assert.deepEqual(splitModelTitle("Gemini 4 Hydrogen (XHigh)"), {{ base: "Gemini 4 Hydrogen", effort: "XHigh" }});
 assert.deepEqual(splitModelTitle("Orchestrator (Neon)"), {{ base: "Orchestrator", effort: "Neon" }});
@@ -325,7 +325,10 @@ const groups = modelGroups(catalog);
 assert.equal(groups.get("Gemini").length, 1);
 const hydrogen = groups.get("Gemini")[0];
 assert.equal(hydrogen.base, "Gemini 4 Hydrogen");
-assert.deepEqual(hydrogen.variants.map((v) => v.effort), ["Low", "High", "XHigh"]);
+// XHigh в селектор не попадает (зависает чаще и стоит больше токенов)
+assert.deepEqual(hydrogen.variants.map((v) => v.effort), ["Low", "High"]);
+assert.equal(isXHigh(catalog[0]), true);
+assert.equal(isXHigh(catalog[1]), false);
 
 const opus = groups.get("Claude")[0];
 assert.equal(pickVariant(opus, "Low").id, "claude-agy-claude-opus-5-5-low");
@@ -420,6 +423,42 @@ console.log("RENDER_STABLE_OK");
         cp = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
         self.assertIn("RENDER_STABLE_OK", cp.stdout)
+
+    def test_web_models_js_shows_high_for_a_session_already_on_xhigh(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node не установлен")
+        models_js = os.path.join(MODULE, "web", "models.js")
+        script = f"""
+import assert from "node:assert/strict";
+import register from {json.dumps("file://" + models_js)};
+function makeNode(tag, cls, text) {{
+  return {{ tagName: tag.toUpperCase(), className: cls || "", textContent: text || "", children: [], hidden: false,
+    disabled: false, value: "", title: "", attrs: {{}}, classList: {{ toggle() {{}} }},
+    setAttribute(k, v) {{ this.attrs[k] = v; }}, append(...n) {{ this.children.push(...n); }},
+    replaceChildren(...n) {{ this.children = [...n]; }},
+    querySelector(sel) {{ return sel === ":scope > .agy-model-picker" ? (this.children.find((c) => c.className === "agy-model-picker") || null) : null; }} }};
+}}
+globalThis.document = {{ documentElement: {{ classList: {{ toggle() {{}} }} }} }};
+const slots = {{}};
+register({{ el: makeNode, addStyle() {{}}, addSlot(n, d) {{ slots[n] = d; }}, post: async () => ({{ data: {{}} }}), banner() {{}} }});
+const root = makeNode("div");
+const models = [
+  {{ id: "claude-agy-gemini-4-hydrogen-xhigh", agy_id: "gemini-4-hydrogen-xhigh", title: "Gemini 4 Hydrogen (XHigh)", category: "Gemini" }},
+  {{ id: "claude-agy-gemini-4-hydrogen-high", agy_id: "gemini-4-hydrogen-high", title: "Gemini 4 Hydrogen (High)", category: "Gemini" }},
+  {{ id: "claude-agy-gemini-4-hydrogen-low", agy_id: "gemini-4-hydrogen-low", title: "Gemini 4 Hydrogen (Low)", category: "Gemini" }},
+];
+const snap = {{ mods: {{ antigravity: {{ antigravity_models: {{ value: {{ aliases: {{}}, models }} }} }} }} }};
+slots["session.header"].render(root, snap, {{ session: {{ name: "s1", state: "ready", model: "claude-agy-gemini-4-hydrogen-xhigh" }} }});
+const [ms, es] = root.children[0].children;
+assert.deepEqual(es.children.map((o) => o.textContent), ["Low", "High"]);     // XHigh в списке нет
+assert.equal(es.value, "claude-agy-gemini-4-hydrogen-high");                  // сессия на xhigh показана как High
+assert.equal(ms.children[0].children.length, 1);                              // одна модель Hydrogen, без двойника
+console.log("XHIGH_SESSION_OK");
+"""
+        cp = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(cp.returncode, 0, cp.stderr or cp.stdout)
+        self.assertIn("XHIGH_SESSION_OK", cp.stdout)
 
 
 if __name__ == "__main__":
