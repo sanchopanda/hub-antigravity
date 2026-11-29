@@ -12,6 +12,7 @@ event control_request / control_response — код выхода 2, как у ag
 """
 import json
 import os
+import signal
 import sys
 import time
 
@@ -68,7 +69,8 @@ def play(events, echo):
 
 def main():
     env = os.environ
-    log({"argv": sys.argv[1:], "env_names": sorted(env), "cwd": os.getcwd(),
+    signal.alarm(300)     # страховка: брошенный фальшивый agy сам не живёт дольше пяти минут
+    log({"pid": os.getpid(), "argv": sys.argv[1:], "env_names": sorted(env), "cwd": os.getcwd(),
          "leak": [k for k, v in env.items() if "SECRET-SENTINEL" in v]})
     pre, turns = load()
     play(pre, "")

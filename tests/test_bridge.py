@@ -4,9 +4,11 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helpers  # noqa: E402
@@ -604,13 +606,56 @@ class Errors(Base):
         import bridge
         b = bridge.Bridge.__new__(bridge.Bridge)
         b.agy_path = "/x/agy"
-        self.assertIn("agy не установлен", b.start_failure(FileNotFoundError(2, "No such file or directory", "/x/agy")))
-        got = b.start_failure(PermissionError(13, "Permission denied", "/x/agy"))
-        self.three_parts(got)
-        self.assertIn("chmod +x /x/agy", got)
-        other = b.start_failure(PermissionError(13, "Permission denied", "/data/state.json"))
-        self.three_parts(other)
-        self.assertIn("/data/state.json", other)
+        with patch.dict(os.environ, {"HUB_MOD_ANTIGRAVITY_DATA": self.sb.data}):     # запись error.json — в данные песочницы
+            self.assertIn("agy не установлен", b.start_failure(FileNotFoundError(2, "No such file or directory", "/x/agy")))
+            got = b.start_failure(PermissionError(13, "Permission denied", "/x/agy"))
+            self.three_parts(got)
+            self.assertIn("chmod +x /x/agy", got)
+            other = b.start_failure(PermissionError(13, "Permission denied", "/data/state.json"))
+            self.three_parts(other)
+            self.assertIn("/data/state.json", other)
+        self.assertIn("agy-start", self.error_json())                    # запись легла рядом с остальным состоянием
+
+    def test_the_error_file_follows_the_data_dir_of_the_state(self):
+        import problems
+        with patch.dict(os.environ, {"HUB_MOD_ANTIGRAVITY_DATA": self.sb.data}):
+            problems.record("agy-start", "Antigravity: проба — причина — действие")
+            self.assertEqual(os.path.dirname(problems._path()), os.path.dirname(store.state_path()))
+            self.assertEqual(os.path.dirname(problems._path()), self.sb.data)
+        self.assertIn("agy-start", self.error_json())
+
+    def test_a_test_cannot_reach_the_live_module_data(self):
+        live = os.path.join(os.path.expanduser("~"), ".hub-personal", "moddata", "antigravity")
+        self.assertIn(os.path.realpath(live), helpers.LIVE_DATA)
+        for env in ({"HUB_MOD_ANTIGRAVITY_DATA": live}, {"HUB_MOD_ANTIGRAVITY_DATA": "", "HUB_STATE_DIR": os.path.dirname(os.path.dirname(live))}):
+            with patch.dict(os.environ, env):
+                with self.assertRaises(AssertionError) as caught:
+                    store.data_dir()
+            self.assertIn("живых данных", str(caught.exception))
+        self.assertFalse(os.path.realpath(store.data_dir()) in helpers.LIVE_DATA)    # по умолчанию данные процесса тестов — свои
+
+    def test_cleanup_leaves_no_agy_behind_even_when_the_bridge_is_killed(self):
+        sb = Sandbox()
+        p = sb.start("hang")
+        p.read(lambda m: m.get("subtype") == "init")
+        p.user("x")
+        self.assertTrue(wait_until(lambda: sb.agy_pids()), "фальшивый agy не запустился")
+        pids = sb.agy_pids()
+        self.assertTrue(all(pid in helpers._pids_with(sb.dir) for pid in pids))
+        sb.cleanup()
+        left = [pid for pid in pids if self.alive(pid)]
+        self.assertEqual(left, [], "после cleanup остались процессы agy")
+
+    @staticmethod
+    def alive(pid):
+        end = time.time() + 3
+        while time.time() < end:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            time.sleep(0.1)
+        return True
 
     def test_not_logged_in_is_one_line_with_the_next_step(self):
         p = self.session("auth")

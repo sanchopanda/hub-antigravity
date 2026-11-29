@@ -1,6 +1,8 @@
 """Общее для тестов модуля antigravity: временная папка хаба, фальшивый agy, запуск моста процессом, чтение его вывода."""
+import atexit
 import json
 import os
+import pwd
 import queue
 import shutil
 import signal
@@ -14,6 +16,48 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = os.path.dirname(HERE)
 sys.path.insert(0, MODULE)
 UUID = "11111111-2222-3333-4444-555555555555"
+
+
+def _live_data_dirs():
+    """Каталоги данных ЖИВОГО модуля: из окружения запуска и стандартный. Тест не имеет права их трогать."""
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    found = {os.path.join(home, ".hub-personal", "moddata", "antigravity")}
+    if os.environ.get("HUB_MOD_ANTIGRAVITY_DATA"):
+        found.add(os.environ["HUB_MOD_ANTIGRAVITY_DATA"])
+    if os.environ.get("HUB_STATE_DIR"):
+        found.add(os.path.join(os.environ["HUB_STATE_DIR"], "moddata", "antigravity"))
+    return {os.path.realpath(x) for x in found}
+
+
+LIVE_DATA = _live_data_dirs()
+_SCRATCH = tempfile.mkdtemp(prefix="agy-test-proc-")        # данные процесса тестов: свои, пока тест не подменил
+
+
+def _inside(path, roots):
+    real = os.path.realpath(path)
+    return any(real == r or real.startswith(r + os.sep) for r in roots)
+
+
+def _guard_store():
+    """Страж: store.data_dir() в процессе тестов не может указывать в живые данные (красный тест вместо записи)."""
+    import store
+    if getattr(store, "_test_guard", False):
+        return
+    real = store.data_dir
+
+    def guarded():
+        path = real()
+        if _inside(path, LIVE_DATA):
+            raise AssertionError(f"тест дошёл до живых данных модуля: {path}")
+        return path
+    store.data_dir = guarded
+    store._test_guard = True
+
+
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+os.environ["HUB_MOD_ANTIGRAVITY_DATA"] = os.path.join(_SCRATCH, "moddata")
+os.environ["HUB_STATE_DIR"] = os.path.join(_SCRATCH, "state")
+_guard_store()
 
 
 class Sandbox:
@@ -98,10 +142,43 @@ class Sandbox:
     def agy_turns(self):
         return [r for r in _lines(self.agy_log) if "turn" in r]
 
+    def agy_pids(self):
+        return [r["pid"] for r in self.agy_runs() if isinstance(r.get("pid"), int)]
+
     def cleanup(self):
         for p in self.procs:
             p.kill()
+        # мост запускает agy в своей сессии: убитый мост его с собой не уносит — гасим сами, по pid из журнала
+        # фальшивого agy и по каталогу песочницы в командной строке (запасной путь, если журнал не успели написать)
+        for pid in set(self.agy_pids()) | set(_pids_with(self.dir)):
+            _kill_group(pid, self.dir)
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _pids_with(needle):
+    """pid процессов, в командной строке которых есть needle (каталог песочницы)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        head, _, command = line.strip().partition(" ")
+        if head.isdigit() and needle in command and int(head) != os.getpid():
+            found.append(int(head))
+    return found
+
+
+def _kill_group(pid, needle):
+    """Убить процесс и его группу, но только если он ещё наш (pid мог перейти чужому процессу)."""
+    if pid not in _pids_with(needle):
+        return
+    for kill in (lambda: os.killpg(pid, signal.SIGKILL), lambda: os.kill(pid, signal.SIGKILL)):
+        try:
+            kill()
+            return
+        except OSError:
+            continue
 
 
 def _lines(path):
