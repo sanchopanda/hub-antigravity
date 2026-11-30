@@ -98,7 +98,8 @@ def session_branch(identity, external, clear=False):
 
 
 class Session(Bridge):
-    def __init__(self, thread, cwd, instructions, resumed, events, mode, restrictions, settings, ask_sock=None):
+    def __init__(self, thread, cwd, instructions, resumed, events, mode, restrictions, settings,
+                 ask_sock=None, liaison=False):
         super().__init__([
             "--resume" if resumed else "--session-id", thread,
             "--model", os.environ.get("HUB_MOD_ANTIGRAVITY_NAME", "claude-agy"),
@@ -113,6 +114,7 @@ class Session(Bridge):
         protected["project_settings"] = settings
         if ask_sock:
             protected["ask_sock"] = ask_sock
+        protected["liaison"] = liaison
         store.write_json(rule_path, protected)
 
     def _read_core(self):
@@ -259,8 +261,6 @@ class Server:
             restrictions = rules["deny"]
             if not isinstance(restrictions, list) or not all(isinstance(x, str) for x in restrictions):
                 raise ValueError("Некорректные ограничения Codex")
-            if rules.get("liaison"):
-                raise ValueError("Связная сессия не поддерживается")
             check_project_permissions(rules)
             _, unmapped = deny.translate(restrictions)
             if unmapped:
@@ -272,6 +272,8 @@ class Server:
                 ("never", "read-only"): "plan",
                 ("on-request", "read-only"): "plan",
             }
+            if rules.get("liaison") and policy == ("never", "workspace-write"):
+                modes[policy] = "bypassPermissions"
             if policy not in modes:
                 raise ValueError("Режим разрешений Codex не поддерживается")
             identity = session_id(name)
@@ -281,7 +283,8 @@ class Server:
         self.external_thread = thread
         ask_sock = self.open_ask(internal)
         self.session = Session(internal, cwd, instructions, resumed, self.events, modes[policy],
-                               restrictions, rules.get("settings") or [], ask_sock=ask_sock)
+                               restrictions, rules.get("settings") or [], ask_sock=ask_sock,
+                               liaison=bool(rules.get("liaison")))
         self.worker = threading.Thread(target=self.run_session, daemon=True)
         self.worker.start()
         self.reply(request, {"thread": {"id": thread}, "cwd": cwd, "model": self.session.model_name,

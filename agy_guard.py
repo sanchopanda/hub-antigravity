@@ -131,6 +131,40 @@ def _forward_ask(rules, args):
     return {"decision": "deny", "reason": text or "Antigravity: не удалось показать карточку вопроса владельцу"}
 
 
+def liaison_denial(tool, args):
+    """Связной читает внешние сообщения: только одна разрешённая команда hub."""
+    if tool not in deny.SHELL_TOOLS:
+        return "Связному доступны только команды hub bus, chats, gist и help"
+    command = deny.command_of(args).strip()
+    words = command.split()
+    if len(words) < 2 or words[0] != "hub":
+        return "Связному доступна только команда hub"
+    allowed = words[1] in ("bus", "chats", "gist", "help")
+    if words[1] == "decided":
+        allowed = (len(words) >= 5 and words[2] == "--card" and
+                   re.fullmatch(r"q[0-9]+", words[3]) is not None and words[4] != "-" and
+                   not any(w == "--file" or w.startswith("--file=") for w in words[4:]))
+    if not allowed:
+        return "Команда hub запрещена связному"
+    quote = None
+    for char in command:
+        if quote == "'":
+            if char == "'":
+                quote = None
+            continue
+        if char in "\n\r`$\\":
+            return "Команда связного содержит подстановку или перенос"
+        if quote == '"':
+            if char == '"':
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in ";&|<>(){}*?[~":
+            return "Команда связного содержит операторы оболочки"
+    return "Незакрытые кавычки" if quote else None
+
+
 def decide(body):
     """{"decision":"deny","reason":…} или None."""
     uuid = store.conv_by_id(conversation(body))
@@ -143,7 +177,8 @@ def decide(body):
     rules = deny.read_rules(uuid)
     if os.environ.get("HUB_ON_CODEX") == "1" and "project_settings" not in rules:
         return {"decision": "deny", "reason": "Antigravity: нет проверенных правил сессии"}
-    why = (project_denial(rules.get("project_settings")) if "project_settings" in rules else None)
+    why = liaison_denial(tool, args) if rules.get("liaison") else None
+    why = why or (project_denial(rules.get("project_settings")) if "project_settings" in rules else None)
     why = why or deny.subagent_hit(tool) or deny.check(rules, tool, args, cwd) or deny.guard_hit(tool, args, cwd)
     if why:
         return {"decision": "deny", "reason": why}

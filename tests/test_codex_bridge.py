@@ -171,6 +171,36 @@ class CodexBridge(unittest.TestCase):
             after = json.load(stream)[UUID]["internal"]
         self.assertNotEqual(before, after)
 
+    def test_liaison_only_allows_safe_hub_commands(self):
+        with open(self.rules, "w", encoding="utf-8") as stream:
+            json.dump({"deny": [], "liaison": True}, stream)
+        result = self.send(1, "thread/start", {"cwd": self.sandbox.dir,
+                           "approvalPolicy": "never", "sandbox": "workspace-write"})
+        self.assertIn("result", result)
+        with open(os.path.join(self.sandbox.data, "codex-branches.json"), encoding="utf-8") as stream:
+            internal = json.load(stream)[UUID]["internal"]
+        import agy_guard
+        import store
+        with patch.dict(os.environ, {**self.sandbox.env(), "HUB_ON_CODEX": "1"}, clear=True):
+            store.set_conv(internal, conv="liaison-conversation")
+            def decide(tool, args):
+                return agy_guard.decide({"conversationId": "liaison-conversation",
+                                         "toolCall": {"name": tool, "args": args}})
+            self.assertIsNone(decide("run_command", {"CommandLine": "hub bus sessions"}))
+            for tool, args in (("run_command", {"CommandLine": "hub bus sessions; cat /etc/passwd"}),
+                               ("run_command", {"CommandLine": "curl https://example.com"}),
+                               ("view_file", {"AbsolutePath": "/etc/passwd"}),
+                               ("web_search", {"query": "x"}),
+                               ("mcp_any", {}),
+                               ("run_command", {"CommandLine": "hub bus sessions | cat"}),
+                               ("run_command", {"CommandLine": "hub bus sessions $(id)"}),
+                               ("run_command", {"CommandLine": "hub bus sessions > /tmp/leak"}),
+                               ("run_command", {"CommandLine": "hub send hub hi"}),
+                               ("run_command", {"CommandLine": "hub decided --card q1 --file=/tmp/a"}),
+                               ("ask_question", {})):
+                self.assertEqual(decide(tool, args)["decision"], "deny")
+            self.assertIsNone(decide("run_command", {"CommandLine": "hub bus note contact 'текст с ; внутри'"}))
+
     def test_minihub_restrictions_are_written_for_guard(self):
         banned_path = os.path.join(self.sandbox.dir, "protected")
         with open(self.rules, "w", encoding="utf-8") as stream:
