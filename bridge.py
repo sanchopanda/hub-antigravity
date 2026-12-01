@@ -23,6 +23,7 @@ import time
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I не добавляет папку скрипта
+import agy_process  # noqa: E402
 import deny  # noqa: E402
 import handoff  # noqa: E402
 import hooks  # noqa: E402
@@ -454,9 +455,9 @@ class Bridge:
         self.gen += 1
         gen = self.gen
         self.turn.marks["spawn"] = self.mono()
-        self.child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        self.child = agy_process.spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       cwd=self.cwd, env=route.clean_env(self.env), text=True, encoding="utf-8",
-                                      bufsize=1, start_new_session=True)
+                                      bufsize=1)
         err = threading.Thread(target=self._read_err, args=(self.child,), daemon=True)
         err.start()
         threading.Thread(target=self._read_agy, args=(self.child, gen, err), daemon=True).start()
@@ -471,6 +472,7 @@ class Bridge:
                 self.q.put(("agy", gen, obj))
         finally:
             code = child.wait()
+            agy_process.terminate(child)
             err.join(timeout=2)   # хвост stderr нужен для разбора ошибки: дочитать до события выхода
             self.q.put(("agy_eof", gen, code))
 
@@ -657,16 +659,7 @@ class Bridge:
             return
         self.gen += 1    # события старого процесса больше не слушаем
         self.child = None
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(c.pid, sig)
-            except OSError:
-                break
-            try:
-                c.wait(timeout=3)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        agy_process.terminate(c)
         self.release_slot()
 
     def stop_child(self, graceful=False):

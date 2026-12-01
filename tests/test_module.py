@@ -229,6 +229,16 @@ class Commands(Env):
         self.assertIn("slots", got)
         self.assertEqual(got["catalog"], catalog)
 
+    def test_cli_catalog_never_waits_for_agy_on_stale_or_missing_cache(self):
+        from unittest.mock import patch
+        with patch.object(agycli, "agy_path", side_effect=AssertionError("CLI must not start agy")):
+            self.assertEqual(agycli.state_payload(now=5000)["catalog"], [])
+            self.assertEqual(json.loads(agycli.handle(["models", "--json"], now=5000)["out"])["models"], [])
+            store.write_json(os.path.join(store.data_dir(), "models.json"), {"fetched_at": 1000, "models": [
+                {"id": "claude-agy-gemini-4-neon-high", "agy_id": "gemini-4-neon-high", "title": "Neon (High)"}]})
+            self.assertEqual(agycli.state_payload(now=5000)["catalog"][0]["agy_id"], "gemini-4-neon-high")
+            self.assertEqual(json.loads(agycli.handle(["models", "--json"], now=5000)["out"])["models"][0]["agy_id"], "gemini-4-neon-high")
+
     def test_model_catalog_uses_agy_and_keeps_categories(self):
         from types import SimpleNamespace
         from unittest.mock import patch

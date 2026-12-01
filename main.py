@@ -5,6 +5,7 @@
 Ещё одна работа в процессе: один раз сообщить владельцу о новом блоке (квота / вход) — owner.notify с dedup_key.
 """
 import os
+import signal
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ sys.path.insert(0, os.environ.get("HUB_REPO") or os.getcwd())   # ядро: hub-
 sys.path.insert(0, HERE)
 from core import hubmod  # noqa: E402
 
+import agy_process  # noqa: E402
 import agycli as agy_cmd  # noqa: E402
 import handoff  # noqa: E402
 import problems  # noqa: E402
@@ -156,6 +158,11 @@ def crash_exit(e):
 
 
 if __name__ == "__main__":
+    def stop_module(*_):
+        agy_process.shutdown()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop_module)
     try:
         hubmod.run()
     except SystemExit:

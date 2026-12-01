@@ -7,6 +7,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agy_process  # noqa: E402
 import problems  # noqa: E402
 import route  # noqa: E402
 import setup as agy_setup  # noqa: E402
@@ -246,13 +247,15 @@ def _normalize_models(rows):
     return out
 
 
-def model_catalog(now=None, run=subprocess.run, force=False):
+def model_catalog(now=None, run=agy_process.run, force=False, cached_only=False):
     """Stable session ids from the models currently offered by `agy models`, cached for five minutes."""
     now = time.time() if now is None else float(now)
     cache = os.path.join(store.data_dir(), "models.json")
     saved = store.read_json(cache)
     models = _normalize_models(saved.get("models")) if isinstance(saved, dict) else []
     fetched = saved.get("fetched_at") if isinstance(saved, dict) else None
+    if cached_only:
+        return models
     if not force and models and isinstance(fetched, (int, float)) \
             and 0 <= now - fetched < MODELS_TTL:
         return models
@@ -307,7 +310,7 @@ def state_payload(now=None):
         "fallback_model": cfg.get("fallback_model"),
         "quota": cached,
         "models": cfg["models"],
-        "catalog": model_catalog(now=now),
+        "catalog": model_catalog(now=now, cached_only=True),
         "max_sessions": cfg["max_sessions"],
         "slots": [{"number": number, "session": session} for number, session in slots],
     }
@@ -328,7 +331,7 @@ def _handle(args, caller_owner=False, now=None):
     if args == ["state", "--json"]:
         return {"out": json.dumps(state_payload(now=now), ensure_ascii=False) + "\n", "err": "", "code": 0}
     if args == ["models", "--json"]:
-        return {"out": json.dumps({"ok": True, "models": model_catalog(now=now)}, ensure_ascii=False) + "\n",
+        return {"out": json.dumps({"ok": True, "models": model_catalog(now=now, cached_only=True)}, ensure_ascii=False) + "\n",
                 "err": "", "code": 0}
     if args == ["unblock"]:
         had = store.block_record()

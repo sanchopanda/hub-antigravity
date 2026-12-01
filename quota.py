@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import agycli
+import agy_process
 import store
 
 KEY = "antigravity_quota"
@@ -209,7 +210,7 @@ def empty_record(now=None, ttl=QUOTA_TTL):
             "gemini": None, "claude_gpt": None}
 
 
-def fetch(run=subprocess.run, agy=None, timeout=TIMEOUT, now=None, ttl=QUOTA_TTL):
+def fetch(run=agy_process.run, agy=None, timeout=TIMEOUT, now=None, ttl=QUOTA_TTL):
     """Опросить `agy -p "/usage" --output-format json`. Всегда возвращает публичный словарь для снимка."""
     now = time.time() if now is None else float(now)
     exe = agy or agycli.agy_path()
@@ -257,7 +258,7 @@ def save_cache(rec):
 class Poller:
     """Хранит состояние опроса квоты и обновляет ключ снимка с кэшем <= 5 минут."""
 
-    def __init__(self, write_state, run=subprocess.run, ttl=QUOTA_TTL,
+    def __init__(self, write_state, run=agy_process.run, ttl=QUOTA_TTL,
                  refresh_ok=REFRESH_OK, refresh_fail=REFRESH_FAIL):
         self.write_state = write_state
         self.run = run
